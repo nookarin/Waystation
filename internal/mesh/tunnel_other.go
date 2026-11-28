@@ -3,6 +3,7 @@
 package mesh
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 )
@@ -24,6 +25,20 @@ func (t *Tunnel) Configure(netip.Addr, netip.Prefix) error { return ErrUnsupport
 
 // SetPeers is unsupported.
 func (t *Tunnel) SetPeers([]Peer) error { return ErrUnsupported }
+
+// AttachRelay is unsupported.
+func (t *Tunnel) AttachRelay(Relayer) {}
+
+// Reflexive is unsupported.
+func (t *Tunnel) Reflexive(context.Context, netip.AddrPort) (netip.AddrPort, error) {
+	return netip.AddrPort{}, ErrUnsupported
+}
+
+// Paths is empty.
+func (t *Tunnel) Paths() map[[32]byte]PeerStat { return nil }
+
+// WGPort is 0.
+func (t *Tunnel) WGPort() int { return 0 }
 
 // Close is a no-op.
 func (t *Tunnel) Close() {}

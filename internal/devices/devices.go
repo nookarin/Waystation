@@ -45,10 +45,21 @@ type Device struct {
 	CreatedAt  time.Time  `json:"created_at"`
 	LastSeen   time.Time  `json:"last_seen"`
 	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+	// KeyExpiresAt is when the device's keys stop being accepted (DEV-5). Nil
+	// means they never expire (an admin switched expiry off for this device).
+	KeyExpiresAt *time.Time `json:"key_expires_at"`
 }
 
 // Revoked reports whether the device has been revoked.
 func (d *Device) Revoked() bool { return d.RevokedAt != nil }
+
+// Expired reports whether the device's keys have expired and need renewing.
+func (d *Device) Expired(now time.Time) bool {
+	return d.KeyExpiresAt != nil && !now.Before(*d.KeyExpiresAt)
+}
+
+// Usable reports whether the device may take part in the mesh at all.
+func (d *Device) Usable(now time.Time) bool { return !d.Revoked() && !d.Expired(now) }
 
 // Service manages devices.
 type Service struct {
@@ -56,6 +67,41 @@ type Service struct {
 	tickets *tickets.Service
 	prefix  netip.Prefix
 	now     func() time.Time
+	// keyLifetime is how long a device's keys stay valid after enrollment or a
+	// renewal (DEV-5). Zero means they never expire.
+	keyLifetime time.Duration
+	// reserved holds keys no device may enrol with: the Station's own. A device
+	// carrying the Station's WireGuard key would be handed the Station's
+	// identity on the relay.
+	reserved map[string]bool
+}
+
+// Reserve forbids enrolling a device with any of these (base64) public keys.
+func (s *Service) Reserve(keys ...string) {
+	if s.reserved == nil {
+		s.reserved = map[string]bool{}
+	}
+	for _, k := range keys {
+		s.reserved[k] = true
+	}
+}
+
+// DefaultKeyLifetime is how long device keys last unless configured otherwise.
+const DefaultKeyLifetime = 180 * 24 * time.Hour
+
+// SetKeyLifetime sets how long keys stay valid from enrollment or renewal;
+// zero turns expiry off for new and renewed devices.
+func (s *Service) SetKeyLifetime(d time.Duration) { s.keyLifetime = d }
+
+// KeyLifetime reports the configured lifetime.
+func (s *Service) KeyLifetime() time.Duration { return s.keyLifetime }
+
+func (s *Service) expiryFrom(t time.Time) *time.Time {
+	if s.keyLifetime <= 0 {
+		return nil
+	}
+	e := t.Add(s.keyLifetime)
+	return &e
 }
 
 // NewService builds a Service for the given mesh range (e.g. 10.77.0.0/16).
@@ -68,7 +114,7 @@ func NewService(db *sql.DB, t *tickets.Service, meshCIDR string) (*Service, erro
 	if !p.Addr().Is4() || p.Bits() > 29 || p.Bits() < 8 {
 		return nil, errors.New("mesh range must be an IPv4 prefix between /8 and /29")
 	}
-	return &Service{db: db, tickets: t, prefix: p, now: time.Now}, nil
+	return &Service{db: db, tickets: t, prefix: p, now: time.Now, keyLifetime: DefaultKeyLifetime}, nil
 }
 
 // MeshPrefix returns the mesh range.
@@ -132,6 +178,9 @@ func (s *Service) Enroll(ctx context.Context, in EnrollInput) (*Device, error) {
 	if checkKey(in.WGPublic) != nil || checkKey(in.SignPublic) != nil {
 		return nil, ErrBadKey
 	}
+	if s.reserved[in.WGPublic] || s.reserved[in.SignPublic] {
+		return nil, ErrBadKey
+	}
 	mac := ""
 	if in.MAC != "" {
 		hw, err := net.ParseMAC(in.MAC)
@@ -163,12 +212,17 @@ func (s *Service) Enroll(ctx context.Context, in EnrollInput) (*Device, error) {
 	d := &Device{
 		ID: uuid.NewString(), UserID: userID, Name: name, WGPublic: in.WGPublic, SignPublic: in.SignPublic,
 		MeshIP: ip.String(), MAC: mac, Endpoints: eps, CreatedAt: s.now(), LastSeen: s.now(),
+		KeyExpiresAt: s.expiryFrom(s.now()),
+	}
+	var expires any
+	if d.KeyExpiresAt != nil {
+		expires = d.KeyExpiresAt.Unix()
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO devices(id, user_id, name, wg_public, sign_public, mesh_ip, mac, endpoints, created_at, last_seen)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO devices(id, user_id, name, wg_public, sign_public, mesh_ip, mac, endpoints, created_at, last_seen, key_expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		d.ID, d.UserID, d.Name, d.WGPublic, d.SignPublic, d.MeshIP, d.MAC, string(epJSON),
-		d.CreatedAt.Unix(), d.LastSeen.Unix()); err != nil {
+		d.CreatedAt.Unix(), d.LastSeen.Unix(), expires); err != nil {
 		if strings.Contains(err.Error(), "devices_user_name") || strings.Contains(err.Error(), "devices.user_id, devices.name") {
 			return nil, ErrNameTaken
 		}
@@ -216,16 +270,20 @@ func (s *Service) allocate(ctx context.Context, tx *sql.Tx) (netip.Addr, error) 
 	return netip.Addr{}, ErrMeshFull
 }
 
-const cols = `id, user_id, name, wg_public, sign_public, mesh_ip, mac, endpoints, created_at, last_seen, revoked_at`
+const cols = `id, user_id, name, wg_public, sign_public, mesh_ip, mac, endpoints, created_at, last_seen, revoked_at, key_expires_at`
 
 func scan(sc interface{ Scan(...any) error }) (*Device, error) {
 	var d Device
 	var eps string
 	var created, seen int64
-	var revoked sql.NullInt64
+	var revoked, expires sql.NullInt64
 	if err := sc.Scan(&d.ID, &d.UserID, &d.Name, &d.WGPublic, &d.SignPublic, &d.MeshIP, &d.MAC, &eps,
-		&created, &seen, &revoked); err != nil {
+		&created, &seen, &revoked, &expires); err != nil {
 		return nil, err
+	}
+	if expires.Valid {
+		t := time.Unix(expires.Int64, 0)
+		d.KeyExpiresAt = &t
 	}
 	if err := json.Unmarshal([]byte(eps), &d.Endpoints); err != nil || d.Endpoints == nil {
 		d.Endpoints = []string{}
@@ -265,8 +323,47 @@ func (s *Service) list(ctx context.Context, where string, args ...any) ([]*Devic
 }
 
 // ListActive returns every non-revoked device.
+// ListActive returns the devices that may take part in the mesh: not revoked
+// and with unexpired keys (DEV-4, DEV-5). Every consumer that decides who may
+// see or reach whom (netmaps, the relay, the Station's own peers) uses this.
 func (s *Service) ListActive(ctx context.Context) ([]*Device, error) {
-	return s.list(ctx, `WHERE revoked_at IS NULL`)
+	return s.list(ctx, `WHERE revoked_at IS NULL AND (key_expires_at IS NULL OR key_expires_at > ?)`, s.now().Unix())
+}
+
+// Renew re-authenticates a device: its keys are valid for another full
+// lifetime from now (or indefinitely if expiry is off). Callers must have
+// authenticated the owner or an admin first.
+func (s *Service) Renew(ctx context.Context, id string) error {
+	var expires any
+	if e := s.expiryFrom(s.now()); e != nil {
+		expires = e.Unix()
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE devices SET key_expires_at = ? WHERE id = ? AND revoked_at IS NULL`, expires, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetKeyExpiry turns key expiry off for one device (admin only, DEV-5), or back
+// on, in which case the device gets a fresh lifetime from now.
+func (s *Service) SetKeyExpiry(ctx context.Context, id string, enabled bool) error {
+	if enabled {
+		return s.Renew(ctx, id)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE devices SET key_expires_at = NULL WHERE id = ? AND revoked_at IS NULL`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ListByUser returns a user's non-revoked devices.

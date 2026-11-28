@@ -12,6 +12,13 @@ services:
       WAYSTATION_PUBLIC_URL: "https://nookarin.dev/waystation"   # embedded in tickets; Riders append /control/v1/...
       WAYSTATION_BASE_PATH: "/waystation"
       WAYSTATION_SECURE_COOKIES: "true"                         # Cloudflare terminates TLS
+      # A Cloudflare Tunnel carries HTTP(S) only, no UDP. Remote devices therefore reach
+      # the Station through the Signal Box over WebSocket (served on the control route,
+      # /waystation/control/v1/relay, which the existing control ingress rule covers),
+      # and the UDP-based paths are not advertised.
+      WAYSTATION_RELAY_WS: "true"
+      WAYSTATION_RELAY_UDP_ADVERTISE: "off"
+      WAYSTATION_WG_ENDPOINT: "off"
       WAYSTATION_ALLOW_PUBLIC_CLIENTS: "true"                   # the Board is reachable from the internet
       WAYSTATION_CLIENT_IP_HEADER: "CF-Connecting-IP"           # real client address, for rate limits
       # MUST BE SET. Only proxies listed here may set that header; if it is empty the

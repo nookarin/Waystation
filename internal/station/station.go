@@ -14,7 +14,9 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +28,7 @@ import (
 	"github.com/nookarin/waystation/internal/lockers"
 	"github.com/nookarin/waystation/internal/mesh"
 	"github.com/nookarin/waystation/internal/netutil"
+	"github.com/nookarin/waystation/internal/signalbox"
 	"github.com/nookarin/waystation/internal/store"
 	"github.com/nookarin/waystation/internal/tickets"
 	"github.com/nookarin/waystation/internal/tlsmgr"
@@ -65,6 +68,27 @@ type Config struct {
 	// (TLS-2). Empty disables it. TLSHosts adds names/IPs to the certificate.
 	TLSAddr  string
 	TLSHosts []string
+	// RelayAddr is the UDP address of the Signal Box, which also answers STUN
+	// (NET-5, REL-2). Empty or "off" disables the UDP transport.
+	RelayAddr string
+	// RelayUDPAdvertise is what devices are told: "" = the control host on the
+	// bound port, "off" = no UDP relay (for example behind a Cloudflare Tunnel,
+	// which carries no UDP), or "host:port" for a standalone Signal Box (REL-3b).
+	RelayUDPAdvertise string
+	// RelayWS serves the Signal Box over WebSocket on the control endpoint
+	// (REL-2, REL-3c).
+	RelayWS bool
+	// RelayBytesPerSec limits each device's relayed traffic (REL-4; 0 = default).
+	RelayBytesPerSec int
+	// WGEndpoint is advertised as where the Station's WireGuard UDP port can be
+	// reached directly: "" = the control host, "off" = nowhere, or "host:port".
+	WGEndpoint string
+	// DeviceKeyLifetime is how long device keys last from enrollment or renewal
+	// (DEV-5). Zero uses the default (180 days); negative means they never expire.
+	DeviceKeyLifetime time.Duration
+	// ExpirySweep is how often the Station looks for devices whose keys just
+	// expired (default 30s).
+	ExpirySweep time.Duration
 	// DisableMesh skips starting WireGuard (tests that only exercise HTTP).
 	DisableMesh bool
 	Static      fs.FS
@@ -81,6 +105,13 @@ type Station struct {
 	control *control.Server
 	board   *board.Board
 	mesh    *mesh.Station
+
+	hub       *signalbox.Hub
+	relayAuth *relayAuth
+	relayPC   net.PacketConn
+
+	stop      chan struct{} // closed on Close, ends background loops
+	activeSig string        // identifies the device set last synced (guarded by syncMu)
 
 	tls                *tlsmgr.Local
 	boardLn, controlLn net.Listener
@@ -103,7 +134,7 @@ func Start(ctx context.Context, cfg Config) (*Station, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	s := &Station{cfg: cfg, log: cfg.Log, store: st}
+	s := &Station{cfg: cfg, log: cfg.Log, store: st, stop: make(chan struct{})}
 	fail := func(err error) (*Station, error) { s.Close(); return nil, err }
 
 	if s.keys, err = identity.LoadOrCreate(filepath.Join(cfg.DataDir, "station-keys.json")); err != nil {
@@ -117,7 +148,20 @@ func Start(ctx context.Context, cfg Config) (*Station, error) {
 	if s.devices, err = devices.NewService(st.DB, tk, cfg.MeshCIDR); err != nil {
 		return fail(err)
 	}
+	// The Station's own keys are public (they are in every netmap); no device may claim them.
+	s.devices.Reserve(identity.B64(s.keys.WGPublic[:]), identity.B64(s.keys.SignPublic))
+	switch {
+	case cfg.DeviceKeyLifetime < 0:
+		s.devices.SetKeyLifetime(0)
+	case cfg.DeviceKeyLifetime > 0:
+		s.devices.SetKeyLifetime(cfg.DeviceKeyLifetime)
+	}
+	relayWS, relayInfo, err := s.startRelay(ctx)
+	if err != nil {
+		return fail(err)
+	}
 	s.control = control.NewServer(control.Config{
+		Relay: relayWS, RelayInfo: relayInfo, WGEndpoint: cfg.WGEndpoint,
 		Devices: s.devices, Keys: s.keys, WGPort: cfg.WGPort, ClientIPHeader: cfg.ClientIPHeader, TrustedProxies: cfg.TrustedProxies, OnChange: s.changed, Log: s.log,
 		Whistle: func(ctx context.Context, from *devices.Device, target string) (int, error) {
 			t, err := s.devices.FindByName(ctx, from.UserID, target)
@@ -162,7 +206,7 @@ func Start(ctx context.Context, cfg Config) (*Station, error) {
 	s.board, err = board.New(ctx, board.Config{
 		Lockers: lk, MaxUploadBytes: cfg.MaxUploadBytes, TLS: s.tls,
 		Accounts: acc, Devices: s.devices, Tickets: tk, Control: s.control, Keys: s.keys,
-		OnChange: s.changed, SecureCookies: cfg.SecureCookies, AllowPublicClients: cfg.AllowPublicClients,
+		OnChange: s.changed, Relayed: s.relayedDevices, SecureCookies: cfg.SecureCookies, AllowPublicClients: cfg.AllowPublicClients,
 		ClientIPHeader: cfg.ClientIPHeader, TrustedProxies: cfg.TrustedProxies, BasePath: cfg.BasePath,
 		Static: cfg.Static, Log: s.log,
 		ControlURL: func(r *http.Request) string {
@@ -184,6 +228,15 @@ func Start(ctx context.Context, cfg Config) (*Station, error) {
 		if s.mesh, err = mesh.NewStation(s.keys.WGPrivate, s.devices.StationIP(), cfg.WGPort); err != nil {
 			return fail(fmt.Errorf("start mesh: %w", err))
 		}
+		if s.hub != nil {
+			// The Station joins its own Signal Box in-process, so devices that
+			// cannot reach its WireGuard port directly are still served.
+			local, err := s.hub.AttachLocal(s.keys.WGPublic)
+			if err != nil {
+				return fail(fmt.Errorf("attach relay: %w", err))
+			}
+			s.mesh.AttachRelay(local)
+		}
 		if err := s.syncMesh(ctx); err != nil {
 			return fail(err)
 		}
@@ -195,6 +248,9 @@ func Start(ctx context.Context, cfg Config) (*Station, error) {
 		s.log.Info("mesh up", "mesh_ip", s.devices.StationIP(), "wg_port", cfg.WGPort, "board_port", cfg.MeshBoardPort)
 	} else {
 		s.log.Warn("mesh disabled")
+		if err := s.syncMesh(ctx); err != nil { // still load the relay's device snapshot
+			return fail(err)
+		}
 	}
 
 	if s.tls != nil {
@@ -220,8 +276,54 @@ func Start(ctx context.Context, cfg Config) (*Station, error) {
 	s.serve(s.controlLn, netutil.StripBase(cfg.BasePath, s.control.Handler()), "control")
 	s.log.Info("control endpoint listening", "addr", s.controlLn.Addr().String())
 
+	s.wg.Add(1)
+	go s.sweepExpired()
+
 	go func() { <-ctx.Done(); s.Close() }()
 	return s, nil
+}
+
+// sweepExpired notices devices whose keys have just expired (DEV-5). Expiry is
+// a matter of the clock, not an event, so without this an expired device would
+// stay in netmaps, in the Station's own WireGuard peers and on the relay until
+// the next unrelated change.
+func (s *Station) sweepExpired() {
+	defer s.wg.Done()
+	every := s.cfg.ExpirySweep
+	if every <= 0 {
+		every = 30 * time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-t.C:
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		devs, err := s.devices.ListActive(ctx)
+		cancel()
+		if err != nil {
+			continue
+		}
+		s.syncMu.Lock()
+		same := deviceSig(devs) == s.activeSig
+		s.syncMu.Unlock()
+		if !same {
+			s.changed()
+		}
+	}
+}
+
+// deviceSig identifies a set of devices, to tell whether it changed.
+func deviceSig(devs []*devices.Device) string {
+	ids := make([]string, len(devs))
+	for i, d := range devs {
+		ids[i] = d.ID
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
 }
 
 func (s *Station) serve(ln net.Listener, h http.Handler, name string) {
@@ -251,14 +353,19 @@ func (s *Station) changed() {
 }
 
 func (s *Station) syncMesh(ctx context.Context) error {
-	if s.mesh == nil {
-		return nil
-	}
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 	devs, err := s.devices.ListActive(ctx)
 	if err != nil {
 		return err
+	}
+	s.activeSig = deviceSig(devs)
+	if s.relayAuth != nil {
+		s.relayAuth.refresh(devs)
+		s.hub.Recheck() // a revoked device loses its relay session now
+	}
+	if s.mesh == nil {
+		return nil
 	}
 	peers := make([]mesh.StationPeer, 0, len(devs))
 	for _, d := range devs {
@@ -267,7 +374,7 @@ func (s *Station) syncMesh(ctx context.Context) error {
 		if err != nil || err2 != nil {
 			continue
 		}
-		peers = append(peers, mesh.StationPeer{PublicKey: k, MeshIP: ip})
+		peers = append(peers, mesh.StationPeer{PublicKey: k, MeshIP: ip, Candidates: candidates(d.Endpoints)})
 	}
 	return s.mesh.SetPeers(peers)
 }
@@ -309,6 +416,7 @@ func (s *Station) Keys() *identity.Keys { return s.keys }
 func (s *Station) Close() { s.closeOnce.Do(s.close) }
 
 func (s *Station) close() {
+	close(s.stop)
 	for _, srv := range s.servers {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		srv.Shutdown(ctx)
@@ -319,6 +427,9 @@ func (s *Station) close() {
 	}
 	if s.tlsLn != nil {
 		s.tlsLn.Close()
+	}
+	if s.relayPC != nil {
+		s.relayPC.Close()
 	}
 	s.wg.Wait()
 	if s.mesh != nil {

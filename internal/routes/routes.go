@@ -7,18 +7,25 @@
 // so this function is the security boundary and is tested accordingly.
 package routes
 
-import "github.com/nookarin/waystation/internal/devices"
+import (
+	"time"
+
+	"github.com/nookarin/waystation/internal/devices"
+)
 
 // VisiblePeers returns the peers `self` may reach under the default policy:
-// the other non-revoked devices of the same user. Cross-user devices are
-// never included. A revoked `self` sees nothing.
+// the other usable devices of the same user (not revoked, keys not expired).
+// Cross-user devices are never included. A `self` that is revoked or whose
+// keys expired (DEV-4, DEV-5) sees nothing. The callers already pass only
+// active devices; this function enforces it too because it is the boundary.
 func VisiblePeers(self *devices.Device, all []*devices.Device) []*devices.Device {
 	out := []*devices.Device{}
-	if self == nil || self.Revoked() {
+	now := time.Now()
+	if self == nil || !self.Usable(now) {
 		return out
 	}
 	for _, d := range all {
-		if d.ID == self.ID || d.Revoked() || d.UserID != self.UserID {
+		if d.ID == self.ID || !d.Usable(now) || d.UserID != self.UserID {
 			continue
 		}
 		out = append(out, d)

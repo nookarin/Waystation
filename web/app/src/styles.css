@@ -69,3 +69,6 @@ progress { width: 140px; }
   .actions { flex-wrap: wrap; }
   .item { flex-direction: column; }
 }
+
+.qr { margin: 0.75rem 0; }
+.qr img { display: block; background: #fff; padding: 8px; border-radius: 8px; image-rendering: pixelated; }

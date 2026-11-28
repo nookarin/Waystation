@@ -78,6 +78,63 @@ func TestReopenIsIdempotentAndKeepsData(t *testing.T) {
 	}
 }
 
+// undoLatestMigration reverts the schema changes of the newest migration (update
+// this when a newer one is added), leaving a database that looks one version old.
+func undoLatestMigration(t *testing.T, st *Store) {
+	t.Helper()
+	for _, q := range []string{
+		`DROP INDEX devices_user`,
+		`DROP INDEX tickets_expires`,
+		`ALTER TABLE devices DROP COLUMN key_expires_at`,
+	} {
+		if _, err := st.DB.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
+// Existing devices get the default 180-day lifetime from their enrollment date,
+// so upgrading never locks anyone out, and revoked devices stay untouched.
+func TestDeviceExpiryMigrationBackfills(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "w.db")
+	st, _ := Open(path)
+	ctx := context.Background()
+	if _, err := st.DB.Exec(`INSERT INTO users(id, username, password_hash, role, created_at) VALUES ('u1','alice','x','user',1)`); err != nil {
+		t.Fatal(err)
+	}
+	undoLatestMigration(t, st)
+	if _, err := st.DB.Exec(`DELETE FROM schema_migrations WHERE version = (SELECT MAX(version) FROM schema_migrations)`); err != nil {
+		t.Fatal(err)
+	}
+	ins := `INSERT INTO devices(id, user_id, name, wg_public, sign_public, mesh_ip, created_at, revoked_at) VALUES (?, 'u1', ?, ?, ?, ?, ?, ?)`
+	if _, err := st.DB.Exec(ins, "d1", "laptop", "w1", "s1", "10.77.0.2", 1_000_000, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.Exec(ins, "d2", "old", "w2", "s2", "10.77.0.3", 1_000_000, 1_000_500); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	st2, err := Open(path)
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	defer st2.Close()
+	var live, revoked *int64
+	if err := st2.DB.QueryRowContext(ctx, `SELECT key_expires_at FROM devices WHERE id = 'd1'`).Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	if live == nil || *live != 1_000_000+180*24*3600 {
+		t.Fatalf("live device expiry = %v, want enrollment + 180 days", live)
+	}
+	if err := st2.DB.QueryRowContext(ctx, `SELECT key_expires_at FROM devices WHERE id = 'd2'`).Scan(&revoked); err != nil {
+		t.Fatal(err)
+	}
+	if revoked != nil {
+		t.Fatalf("revoked device got an expiry: %v", *revoked)
+	}
+}
+
 func TestPendingMigrationMakesBackup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "w.db")
 	st, _ := Open(path)
@@ -86,10 +143,7 @@ func TestPendingMigrationMakesBackup(t *testing.T) {
 	if _, err := st.DB.Exec(`DELETE FROM schema_migrations WHERE version = (SELECT MAX(version) FROM schema_migrations)`); err != nil {
 		t.Fatal(err)
 	}
-	// Undo the latest migration's schema (update this when a newer migration is added).
-	if _, err := st.DB.Exec(`DROP TABLE locker_usage`); err != nil {
-		t.Fatal(err)
-	}
+	undoLatestMigration(t, st)
 	st.Close()
 
 	st2, err := Open(path)

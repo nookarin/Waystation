@@ -33,6 +33,24 @@ export interface Device {
   connection: 'direct' | 'relayed' | 'offline';
   last_seen: string;
   created_at: string;
+  /** When the device's keys stop working (DEV-5); null if expiry is off for it. */
+  key_expires_at: string | null;
+}
+
+export type KeyStatus =
+  | { state: 'never' }
+  | { state: 'ok' | 'soon' | 'expired'; days: number };
+
+const SOON_DAYS = 14;
+
+/** Summarises a device's key expiry for display. "soon" means within two weeks. */
+export function keyStatus(expiresAt: string | null | undefined, now: Date = new Date()): KeyStatus {
+  if (!expiresAt) return { state: 'never' };
+  const ms = new Date(expiresAt).getTime() - now.getTime();
+  if (Number.isNaN(ms)) return { state: 'never' };
+  if (ms <= 0) return { state: 'expired', days: 0 };
+  const days = Math.ceil(ms / 86_400_000);
+  return { state: days <= SOON_DAYS ? 'soon' : 'ok', days };
 }
 
 export interface Entry {

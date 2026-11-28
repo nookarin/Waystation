@@ -1,9 +1,12 @@
 package board
 
 import (
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"time"
+
+	"rsc.io/qr"
 
 	"github.com/nookarin/waystation/internal/accounts"
 	"github.com/nookarin/waystation/internal/devices"
@@ -190,15 +193,20 @@ func (b *Board) handleTicket(w http.ResponseWriter, r *http.Request, a *authCtx)
 		ID:         id,
 		Secret:     secret,
 	})
-	writeJSON(w, http.StatusCreated, map[string]any{"ticket": str, "expires_at": exp, "station": b.cfg.ControlURL(r)})
+	resp := map[string]any{"ticket": str, "expires_at": exp, "station": b.cfg.ControlURL(r)}
+	// DEV-7: the same ticket as a QR code for the Android app. It is rendered
+	// here so the single-use secret never goes to a third-party QR service.
+	if code, err := qr.Encode(str, qr.M); err == nil {
+		resp["qr"] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(code.PNG())
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 type deviceView struct {
 	*devices.Device
 	Owner  string `json:"owner"`
 	Online bool   `json:"online"`
-	// Connection is "direct" or "offline". Every live connection is direct until
-	// the Signal Box relay exists (Phase 3), which will add "relayed" (UI-3).
+	// Connection is "direct", "relayed" (through the Signal Box) or "offline" (UI-3).
 	Connection string `json:"connection"`
 }
 
@@ -227,11 +235,18 @@ func (b *Board) handleDevices(w http.ResponseWriter, r *http.Request, a *authCtx
 		owners[a.User.ID] = a.User.Username
 	}
 	online := b.cfg.Control.Online()
+	var relayed map[string]bool // WireGuard public key -> reached through the Signal Box
+	if b.cfg.Relayed != nil {
+		relayed = b.cfg.Relayed()
+	}
 	out := make([]deviceView, 0, len(list))
 	for _, d := range list {
 		conn := "offline"
 		if online[d.ID] {
 			conn = "direct"
+			if relayed[d.WGPublic] {
+				conn = "relayed"
+			}
 		}
 		out = append(out, deviceView{Device: d, Owner: owners[d.UserID], Online: online[d.ID], Connection: conn})
 	}
@@ -247,6 +262,57 @@ func (b *Board) ownDevice(w http.ResponseWriter, r *http.Request, a *authCtx) *d
 		return nil
 	}
 	return d
+}
+
+// handleDeviceRenew re-authenticates a device (DEV-5): the logged-in owner (or
+// an admin) vouches for it, and its keys get a fresh lifetime. The device
+// reconnects by itself; nothing has to be done on it.
+func (b *Board) handleDeviceRenew(w http.ResponseWriter, r *http.Request, a *authCtx) {
+	d := b.ownDevice(w, r, a)
+	if d == nil {
+		return
+	}
+	if err := b.cfg.Devices.Renew(r.Context(), d.ID); err != nil {
+		b.accountErr(w, err)
+		return
+	}
+	b.cfg.OnChange() // an expired device rejoins netmaps and the relay now
+	nd, err := b.cfg.Devices.Get(r.Context(), d.ID)
+	if err != nil {
+		b.accountErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, nd)
+}
+
+// handleDeviceKeyExpiry lets an admin switch key expiry off for one device, for
+// example a headless server nobody can visit (DEV-5). Admin only.
+func (b *Board) handleDeviceKeyExpiry(w http.ResponseWriter, r *http.Request, a *authCtx) {
+	d := b.ownDevice(w, r, a)
+	if d == nil {
+		return
+	}
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.Enabled == nil {
+		writeErr(w, http.StatusBadRequest, `send {"enabled": true|false}`)
+		return
+	}
+	if err := b.cfg.Devices.SetKeyExpiry(r.Context(), d.ID, *body.Enabled); err != nil {
+		b.accountErr(w, err)
+		return
+	}
+	b.cfg.OnChange()
+	nd, err := b.cfg.Devices.Get(r.Context(), d.ID)
+	if err != nil {
+		b.accountErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, nd)
 }
 
 func (b *Board) handleDeviceRename(w http.ResponseWriter, r *http.Request, a *authCtx) {

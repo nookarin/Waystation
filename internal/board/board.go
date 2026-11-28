@@ -42,6 +42,9 @@ type Config struct {
 	Control  *control.Server
 	Keys     *identity.Keys
 	OnChange func()
+	// Relayed reports which devices the Station currently reaches through the
+	// Signal Box rather than directly, keyed by base64 WireGuard public key (UI-3).
+	Relayed func() map[string]bool
 	// ControlURL returns the control-endpoint URL to embed in tickets.
 	ControlURL func(r *http.Request) string
 	// SecureCookies forces the Secure cookie flag (it is always set over TLS).
@@ -138,6 +141,8 @@ func (b *Board) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/devices/{id}", b.auth(false, b.handleDeviceRename))
 	mux.HandleFunc("DELETE /api/devices/{id}", b.auth(false, b.handleDeviceRevoke))
 	mux.HandleFunc("POST /api/devices/{id}/wake", b.auth(false, b.handleDeviceWake))
+	mux.HandleFunc("POST /api/devices/{id}/renew", b.auth(false, b.handleDeviceRenew))
+	mux.HandleFunc("PUT /api/devices/{id}/key-expiry", b.auth(true, b.handleDeviceKeyExpiry))
 	mux.HandleFunc("GET /api/users", b.auth(true, b.handleUsers))
 	mux.HandleFunc("POST /api/users/{id}/password", b.auth(true, b.handleResetPassword))
 	mux.HandleFunc("POST /api/invites", b.auth(true, b.handleInvite))

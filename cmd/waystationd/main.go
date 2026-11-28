@@ -86,6 +86,21 @@ func main() {
 		}
 	}
 
+	// DEV-5: device keys last 180 days by default; 0 turns expiry off.
+	keyLifetime := time.Duration(envInt("WAYSTATION_DEVICE_KEY_DAYS", 180)) * 24 * time.Hour
+	if keyLifetime == 0 {
+		keyLifetime = -1
+	}
+
+	// Signal Box (REL-1..4): UDP (also answers STUN) on :51822, and WebSocket on
+	// the control endpoint. "off" turns a transport off. (51821 is the Rider's
+	// default WireGuard port, and a Rider may run on the same machine.)
+	relayAddr := env("WAYSTATION_RELAY_ADDR", ":51822")
+	if strings.EqualFold(relayAddr, "off") {
+		relayAddr = ""
+	}
+	relayWS := !strings.EqualFold(env("WAYSTATION_RELAY_WS", "true"), "false")
+
 	trusted, err := netutil.ParsePrefixes(os.Getenv("WAYSTATION_TRUSTED_PROXIES"))
 	if err != nil {
 		log.Error("WAYSTATION_TRUSTED_PROXIES", "err", err)
@@ -118,6 +133,12 @@ func main() {
 		TrustedProxies:     trusted,
 		TLSAddr:            tlsAddr,
 		TLSHosts:           tlsHosts,
+		DeviceKeyLifetime:  keyLifetime,
+		RelayAddr:          relayAddr,
+		RelayUDPAdvertise:  os.Getenv("WAYSTATION_RELAY_UDP_ADVERTISE"),
+		RelayWS:            relayWS,
+		RelayBytesPerSec:   envInt("WAYSTATION_RELAY_RATE_KB", 0) << 10,
+		WGEndpoint:         os.Getenv("WAYSTATION_WG_ENDPOINT"),
 		MaxUploadBytes:     int64(envInt("WAYSTATION_MAX_UPLOAD_MB", 0)) << 20,
 		Static:             web.Dist(),
 		Log:                log,

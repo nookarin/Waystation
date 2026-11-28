@@ -37,6 +37,14 @@ type Config struct {
 	Whistle  func(ctx context.Context, requester *devices.Device, target string) (int, error)
 	OnChange func() // called after enrollment / endpoint changes
 	Log      *slog.Logger
+
+	// Relay, when set, is served at /control/v1/relay: the Signal Box over
+	// WebSocket (REL-2). It authenticates devices itself (signed Hello).
+	Relay http.Handler
+	// RelayInfo is advertised to devices in their netmap; nil if the relay is off.
+	RelayInfo *RelayInfo
+	// WGEndpoint is advertised as StationInfo.Endpoint ("", "off" or host:port).
+	WGEndpoint string
 }
 
 // Server is the public control endpoint. It serves no pages, login or
@@ -72,6 +80,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /control/v1/enroll", s.handleEnroll)
 	mux.HandleFunc("GET /control/v1/ws", s.handleWS)
 	mux.HandleFunc("POST /control/v1/whistle", s.handleWhistle)
+	if s.cfg.Relay != nil {
+		mux.Handle("GET /control/v1/relay", s.cfg.Relay)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok\n") })
 	return mux
 }
@@ -99,7 +110,9 @@ func (s *Server) NetmapFor(ctx context.Context, d *devices.Device) (*Netmap, err
 			WGPublic: identity.B64(s.cfg.Keys.WGPublic[:]),
 			MeshIP:   s.cfg.Devices.StationIP().String(),
 			WGPort:   s.cfg.WGPort,
+			Endpoint: s.cfg.WGEndpoint,
 		},
+		Relay: s.cfg.RelayInfo,
 		Peers: []PeerInfo{},
 	}
 	for _, p := range routes.VisiblePeers(d, all) {
@@ -199,7 +212,7 @@ func (s *Server) handleWhistle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dev, err := s.cfg.Devices.Get(r.Context(), env.Device)
-	if err != nil || dev.Revoked() {
+	if err != nil || !dev.Usable(time.Now()) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -240,7 +253,7 @@ func (se *session) pushNetmap(ctx context.Context) error {
 	se.mu.Lock()
 	defer se.mu.Unlock()
 	d, err := se.srv.cfg.Devices.Get(ctx, se.devID)
-	if err != nil || d.Revoked() {
+	if err != nil || !d.Usable(time.Now()) {
 		return devices.ErrNotFound
 	}
 	nm, err := se.srv.NetmapFor(ctx, d)
@@ -313,6 +326,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	// Only a caller that proved it holds the device key learns that the key
+	// expired; anyone else just sees "unauthorized".
+	if dev.Expired(time.Now()) {
+		writeErr(w, http.StatusUnauthorized, ErrKeyExpiredMsg)
+		return
+	}
 	ws, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
@@ -375,8 +394,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cur, err := s.cfg.Devices.Get(ctx, dev.ID)
-		if err != nil || cur.Revoked() {
-			ws.Close(websocket.StatusPolicyViolation, "device revoked")
+		if err != nil || !cur.Usable(time.Now()) {
+			ws.Close(websocket.StatusPolicyViolation, "device revoked or expired")
 			return
 		}
 		if err := s.verifier.Check(&m, ed25519.PublicKey(pub)); err != nil {

@@ -14,6 +14,11 @@ services:
       # WAYSTATION_TLS_HOSTS: "nas.lan"         # extra names/IPs for the certificate
       # WAYSTATION_MAX_UPLOAD_MB: "0"           # cap for one resumable upload (0 = unlimited)
       # WAYSTATION_WG_PORT: "51820"             # WireGuard (UDP)
+      # WAYSTATION_RELAY_ADDR: ":51822"         # Signal Box relay + STUN (UDP); "off" disables
+      # WAYSTATION_RELAY_WS: "true"             # Signal Box over WebSocket on the control endpoint
+      # WAYSTATION_RELAY_RATE_KB: "4096"        # per-device relay limit, KiB/s (default 4096)
+      # WAYSTATION_RELAY_UDP_ADVERTISE: ""      # "" = control host; "off"; or "host:port" of a standalone Signal Box
+      # WAYSTATION_WG_ENDPOINT: ""              # "" = control host; "off" = no direct WireGuard path; or "host:port"
       # --- mesh ---
       # WAYSTATION_MESH_CIDR: "10.77.0.0/16"
       # The address Riders use to reach the control endpoint. Set this to the

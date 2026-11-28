@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, timeAgo, type Device, type State } from './api';
+import { api, keyStatus, timeAgo, type Device, type State } from './api';
 
-interface Ticket { ticket: string; expires_at: string; station: string }
+interface Ticket { ticket: string; expires_at: string; station: string; qr?: string }
 
 export function DevicesPage({ state }: { state: State }) {
   const admin = state.user?.role === 'admin';
@@ -32,7 +32,7 @@ export function DevicesPage({ state }: { state: State }) {
         {devices.isError && <p className="error" role="alert">{devices.error.message}</p>}
         {devices.data?.length === 0 && <p className="muted">No devices yet. Add one below.</p>}
         <ul className="list">
-          {devices.data?.map((d) => <DeviceRow key={d.id} d={d} showOwner={all} canWake={!!wake?.available} onChange={refresh} />)}
+          {devices.data?.map((d) => <DeviceRow key={d.id} d={d} admin={admin} showOwner={all} canWake={!!wake?.available} onChange={refresh} />)}
         </ul>
       </section>
       <AddDevice />
@@ -40,8 +40,14 @@ export function DevicesPage({ state }: { state: State }) {
   );
 }
 
-function DeviceRow({ d, showOwner, canWake, onChange }: { d: Device; showOwner: boolean; canWake: boolean; onChange: () => void }) {
+function DeviceRow({ d, admin, showOwner, canWake, onChange }: { d: Device; admin: boolean; showOwner: boolean; canWake: boolean; onChange: () => void }) {
   const [editing, setEditing] = useState(false);
+  const keys = keyStatus(d.key_expires_at);
+  const renew = useMutation({ mutationFn: () => api('POST', `devices/${d.id}/renew`, {}), onSuccess: onChange });
+  const toggleExpiry = useMutation({
+    mutationFn: () => api('PUT', `devices/${d.id}/key-expiry`, { enabled: keys.state === 'never' }),
+    onSuccess: onChange,
+  });
   const [name, setName] = useState(d.name);
   const [mac, setMac] = useState(d.mac ?? '');
   const patch = useMutation({
@@ -61,6 +67,16 @@ function DeviceRow({ d, showOwner, canWake, onChange }: { d: Device; showOwner: 
           <span> · {d.mesh_ip}</span>
           <span> · MAC {d.mac || 'not set'}</span>
         </div>
+        {keys.state === 'expired' && (
+          <p className="warn" role="status">
+            This device's keys have expired, so it is disconnected. Renew it to let it reconnect; nothing needs to be done on the device.
+          </p>
+        )}
+        {keys.state === 'soon' && <p className="muted small">Keys expire in {keys.days} day{keys.days === 1 ? '' : 's'}.</p>}
+        {keys.state === 'ok' && <p className="muted small">Keys valid for {keys.days} more days.</p>}
+        {keys.state === 'never' && <p className="muted small">Keys do not expire.</p>}
+        {renew.isError && <p className="error" role="alert">{renew.error.message}</p>}
+        {toggleExpiry.isError && <p className="error" role="alert">{toggleExpiry.error.message}</p>}
         {editing && (
           <form className="inline-form" onSubmit={(e) => { e.preventDefault(); patch.mutate(); }}>
             <label className="field"><span>Name</span>
@@ -81,6 +97,16 @@ function DeviceRow({ d, showOwner, canWake, onChange }: { d: Device; showOwner: 
       <div className="actions">
         <button disabled={!canWake || !d.mac || wake.isPending} onClick={() => wake.mutate()}
           title={!d.mac ? 'Add a MAC address first' : !canWake ? 'Whistle is unavailable on this Station' : 'Send Wake-on-LAN'}>Wake</button>
+        {keys.state !== 'never' && (
+          <button className={keys.state === 'expired' ? '' : 'ghost'} disabled={renew.isPending} onClick={() => renew.mutate()}
+            title="Re-authenticate this device: its keys are valid for a fresh period">Renew</button>
+        )}
+        {admin && (
+          <button className="ghost" disabled={toggleExpiry.isPending} onClick={() => toggleExpiry.mutate()}
+            title="Admins can stop a device's keys from expiring, for example a server nobody visits">
+            {keys.state === 'never' ? 'Turn expiry on' : 'Turn expiry off'}
+          </button>
+        )}
         <button className="ghost" onClick={() => setEditing(!editing)}>Edit</button>
         <button className="danger" onClick={() => { if (window.confirm(`Revoke ${d.name}? It loses access immediately.`)) revoke.mutate(); }}>Revoke</button>
       </div>
@@ -101,6 +127,12 @@ function AddDevice() {
         <div className="ticket">
           <p>On the new device:</p>
           <pre><code>way join {t.ticket}</code></pre>
+          {t.qr && (
+            <figure className="qr">
+              <img src={t.qr} width={220} height={220} alt="QR code of the ticket, for the Waystation phone app" />
+              <figcaption className="muted small">Or scan this with the Waystation phone app.</figcaption>
+            </figure>
+          )}
           <p className="muted">Expires {new Date(t.expires_at).toLocaleTimeString()}. Station: {t.station}</p>
         </div>
       )}

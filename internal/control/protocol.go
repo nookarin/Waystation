@@ -193,11 +193,32 @@ type EndpointsReport struct {
 	Endpoints []string `json:"endpoints"`
 }
 
+// ErrKeyExpiredMsg is what the Station tells a device whose keys have expired
+// (DEV-5). Riders recognise it to show how to renew instead of "revoked".
+const ErrKeyExpiredMsg = "device key expired: renew it in the Departures Board"
+
 // StationInfo describes the Station as a WireGuard peer.
 type StationInfo struct {
 	WGPublic string `json:"wg_public"`
 	MeshIP   string `json:"mesh_ip"`
 	WGPort   int    `json:"wg_port"`
+	// Endpoint is where the Station's WireGuard port can be reached directly:
+	// "" means the control URL's host with WGPort (the LAN default), "off" means
+	// there is no direct path (for example the Station sits behind a Cloudflare
+	// Tunnel, which carries no UDP) and the Signal Box is used.
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
+// RelayInfo tells a device how to reach the Signal Box (REL-2). It is absent
+// when the relay is disabled.
+type RelayInfo struct {
+	// UDP is the "host:port" of the UDP relay, which also answers STUN. Empty
+	// with UDPPort set means the control URL's host on that port.
+	UDP     string `json:"udp,omitempty"`
+	UDPPort int    `json:"udp_port,omitempty"`
+	// WS says the control endpoint also serves the relay over WebSocket at
+	// /control/v1/relay, which works through HTTP-only fronts.
+	WS bool `json:"ws,omitempty"`
 }
 
 // PeerInfo describes another device this device may reach.
@@ -216,5 +237,6 @@ type Netmap struct {
 	MeshIP   string      `json:"mesh_ip"`
 	MeshCIDR string      `json:"mesh_cidr"`
 	Station  StationInfo `json:"station"`
+	Relay    *RelayInfo  `json:"relay,omitempty"`
 	Peers    []PeerInfo  `json:"peers"`
 }

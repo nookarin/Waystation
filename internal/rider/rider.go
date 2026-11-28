@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/nookarin/waystation/internal/control"
 	"github.com/nookarin/waystation/internal/identity"
 	"github.com/nookarin/waystation/internal/mesh"
+	"github.com/nookarin/waystation/internal/signalbox"
 	"github.com/nookarin/waystation/internal/tickets"
 )
 
@@ -35,6 +37,10 @@ const DefaultListenPort = 51821
 
 // ErrRejected means the Station refused this device's credentials (revoked).
 var ErrRejected = errors.New("the station rejected this device; it may have been revoked (run `way leave`, then join again with a new ticket)")
+
+// ErrKeyExpired means this device's keys expired (DEV-5). Nothing is lost: the
+// owner renews the device in the Departures Board and it reconnects by itself.
+var ErrKeyExpired = errors.New("this device's keys have expired; renew the device in the Departures Board (Devices > Renew), then run `way up` again")
 
 // State is a Rider's persisted enrollment.
 type State struct {
@@ -233,6 +239,31 @@ type Client struct {
 	Keys  *identity.Keys
 	Dir   string
 	Log   func(format string, args ...any)
+	// ExtraEndpoints supplies addresses to report besides the local ones, such
+	// as the public address learned with STUN (NET-5). Optional.
+	ExtraEndpoints func() []string
+}
+
+// endpoints is everything this device reports to the Station.
+func (c *Client) endpoints() []string {
+	eps := LocalEndpoints(c.State.ListenPort, meshPrefix(c.State))
+	if c.ExtraEndpoints != nil {
+		for _, e := range c.ExtraEndpoints() {
+			if len(eps) < 16 && !containsString(eps, e) {
+				eps = append(eps, e)
+			}
+		}
+	}
+	return eps
+}
+
+func containsString(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) logf(f string, a ...any) {
@@ -280,6 +311,11 @@ func (c *Client) ConnectOnce(ctx context.Context, apply func(*control.Netmap) er
 	cancelDial()
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			if resp.Body != nil {
+				if body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048)); bytes.Contains(body, []byte("key expired")) {
+					return ErrKeyExpired
+				}
+			}
 			return ErrRejected
 		}
 		return err
@@ -306,7 +342,7 @@ func (c *Client) ConnectOnce(ctx context.Context, apply func(*control.Netmap) er
 		t := time.NewTicker(20 * time.Second)
 		defer t.Stop()
 		for first := true; ; first = false {
-			eps := LocalEndpoints(c.State.ListenPort, meshPrefix(c.State))
+			eps := c.endpoints()
 			if first || !equalStrings(eps, last) {
 				if send(control.TypeEndpoints, control.EndpointsReport{Endpoints: eps}) != nil {
 					cancel()
@@ -371,7 +407,13 @@ func (c *Client) Run(ctx context.Context, apply func(*control.Netmap) error) err
 		if errors.Is(err, ErrRejected) {
 			return err
 		}
-		if time.Since(started) > time.Minute {
+		if errors.Is(err, ErrKeyExpired) {
+			// Keep trying slowly: once the owner renews the device it comes back
+			// without a restart.
+			c.logf("%v", err)
+			backoff = 30 * time.Second
+		}
+		if time.Since(started) > time.Minute && !errors.Is(err, ErrKeyExpired) {
 			backoff = time.Second
 		}
 		c.logf("control connection lost (%v); retrying in %s", err, backoff)
@@ -472,9 +514,13 @@ func PeersFromNetmap(nm *control.Netmap, stationHost string, local []netip.Prefi
 	if err != nil {
 		return nil, err
 	}
-	sp := mesh.Peer{PublicKey: stKey, AllowedIPs: []netip.Prefix{netip.PrefixFrom(stIP, 32)}, Keepalive: 25}
-	if ap, ok := resolveEndpoint(stationHost, nm.Station.WGPort); ok {
+	sp := mesh.Peer{
+		PublicKey: stKey, AllowedIPs: []netip.Prefix{netip.PrefixFrom(stIP, 32)}, Keepalive: 25,
+		RelayID: signalbox.IDFor(stKey), // reachable through the Signal Box when no direct path works
+	}
+	if ap, ok := stationEndpoint(nm.Station, stationHost); ok {
 		sp.Endpoint = ap
+		sp.Candidates = []netip.AddrPort{ap}
 	}
 	peers = append(peers, sp)
 	for _, p := range nm.Peers {
@@ -486,12 +532,65 @@ func PeersFromNetmap(nm *control.Netmap, stationHost string, local []netip.Prefi
 		if err != nil {
 			continue
 		}
-		peers = append(peers, mesh.Peer{
+		cands := OrderCandidates(local, p.Endpoints)
+		peer := mesh.Peer{
 			PublicKey: k, AllowedIPs: []netip.Prefix{netip.PrefixFrom(ip, 32)},
-			Endpoint: PickEndpoint(local, p.Endpoints), Keepalive: 25,
-		})
+			Keepalive: 25, RelayID: signalbox.IDFor(k), Candidates: cands,
+		}
+		if len(cands) > 0 {
+			peer.Endpoint = cands[0]
+		}
+		peers = append(peers, peer)
 	}
 	return peers, nil
+}
+
+// stationEndpoint is where to try the Station's WireGuard port directly. The
+// Station may say the port is not reachable at all (for example behind a
+// Cloudflare Tunnel), in which case only the Signal Box is used.
+func stationEndpoint(si control.StationInfo, stationHost string) (netip.AddrPort, bool) {
+	switch si.Endpoint {
+	case "off":
+		return netip.AddrPort{}, false
+	case "":
+		return resolveEndpoint(stationHost, si.WGPort)
+	}
+	host, portStr, err := net.SplitHostPort(si.Endpoint)
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	return resolveEndpoint(host, port)
+}
+
+// OrderCandidates parses a peer's reported endpoints into the addresses worth
+// probing: those on one of our own subnets first (same LAN, NET-4), then the
+// rest in the order reported (typically the public address learned with STUN
+// last, since it needs a NAT that allows hairpinning or a different network).
+func OrderCandidates(local []netip.Prefix, eps []string) []netip.AddrPort {
+	var lan, rest []netip.AddrPort
+	for _, e := range eps {
+		ap, err := netip.ParseAddrPort(e)
+		if err != nil || ap.Port() == 0 || ap.Addr().IsUnspecified() || ap.Addr().IsMulticast() {
+			continue
+		}
+		onLAN := false
+		for _, l := range local {
+			if l.Contains(ap.Addr()) {
+				onLAN = true
+				break
+			}
+		}
+		if onLAN {
+			lan = append(lan, ap)
+		} else {
+			rest = append(rest, ap)
+		}
+	}
+	return append(lan, rest...)
 }
 
 func resolveEndpoint(host string, port int) (netip.AddrPort, bool) {

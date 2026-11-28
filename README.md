@@ -6,8 +6,11 @@ Every device you own joins a private, encrypted WireGuard network. Services live
 reach your own things from anywhere without exposing a login page to the internet.
 
 > **Status: early.** Accounts, device enrollment, the LAN mesh, the Departures Board, Lockers (file storage),
-> Wake-on-LAN (Whistle) and local HTTPS work today. NAT traversal, the relay (Signal Box), automatic certificates for
-> real domains and the Android app are not built yet. See [What works today](#what-works-today).
+> Wake-on-LAN (Whistle), local HTTPS, NAT traversal (STUN, hole punching), the relay (Signal Box, over UDP and
+> WebSocket), device key expiry and ticket QR codes are built. They are tested on loopback and with simulated failures
+> only: the NAT test lab and a real phone-hotspot run have not been done. Mesh name resolution, automatic certificates for
+> real domains and the Android app are not built yet. See [What works today](#what-works-today) and
+> [the threat model](docs/threat-model.md).
 
 ## Vocabulary
 
@@ -52,7 +55,8 @@ Host networking is the default (it is required for Wake-on-LAN later). Every por
 | 8080 | TCP | Departures Board on the LAN (`WAYSTATION_BOARD_ADDR`, `off` = mesh only) | LAN only; non-private clients are refused |
 | 8081 | TCP | Control endpoint: enrollment and signed Rider traffic only (`WAYSTATION_CONTROL_ADDR`) | May be public; serves no pages or login |
 | 8443 | TCP | Departures Board over HTTPS with the local CA (`WAYSTATION_TLS_ADDR`, `off` = disabled) | LAN only; non-private clients are refused |
-| 51820 | UDP | Station WireGuard (`WAYSTATION_WG_PORT`) | Forward this on your router for remote devices |
+| 51820 | UDP | Station WireGuard (`WAYSTATION_WG_PORT`) | Forward this on your router for the fastest remote path |
+| 51822 | UDP | Signal Box relay and STUN (`WAYSTATION_RELAY_ADDR`) | Forward this too, or rely on the WebSocket relay |
 | 51821 | UDP | Rider WireGuard (`way join --listen-port`) | Devices |
 | 8080 | TCP | Departures Board on the mesh address (`WAYSTATION_MESH_BOARD_PORT`) | Mesh only |
 
@@ -178,5 +182,29 @@ LAN before (or without) publishing; visitors through the tunnel just see the sig
 
 `deploy/cloudflared.example.yml` shows the two ingress rules to add to your existing tunnel: `/waystation/control/*` to port 18081 and the rest of `/waystation` to port 18080 (change them with `WAYSTATION_BOARD_PORT` and `WAYSTATION_CONTROL_PORT` in a `.env` file). Keep your other project's rules.
 
-WireGuard (UDP 51820) cannot travel through a Cloudflare Tunnel. Enrollment and the dashboard work through the tunnel, but a remote device
-can only join the mesh if the Station's UDP port is also reachable (router port forward or a relay; automatic NAT traversal is a later phase).
+WireGuard (UDP 51820) cannot travel through a Cloudflare Tunnel, so remote devices reach the Station through the **Signal Box** over WebSocket
+(see "Connecting through NAT and the Signal Box" below). `compose.public.yaml` already advertises only that transport. Throughput is lower than a
+direct tunnel and is subject to Cloudflare's terms; devices on the same LAN still connect directly.
+
+## Connecting through NAT and the Signal Box
+
+Devices try the fastest path that works, automatically:
+
+1. **Same LAN:** devices on one subnet connect directly.
+2. **Direct across NAT:** each device learns its public address with STUN (answered by the Station itself on the Signal Box UDP port, no third-party
+   service) and reports it. The Station sends every device the others' addresses at the same moment, and both sides probe each other, which opens
+   the NAT mappings (hole punching). A probe that is answered from the peer's own address proves a two-way path and moves the tunnel to direct.
+3. **Signal Box relay:** when no direct path works, WireGuard packets are forwarded by the Station. They are already end-to-end encrypted between the
+   two devices, so the Signal Box cannot read them. A tunnel starts on the relay so it works immediately, then upgrades to direct if it can, and falls
+   back to the relay if a direct path stops answering. The dashboard shows `direct` or `relayed` per device.
+
+The relay has two transports, and a device uses UDP first, then WebSocket:
+
+| Transport | Port | Use |
+|---|---|---|
+| UDP | 51822/UDP (`WAYSTATION_RELAY_ADDR`, `off` disables) | Fast. Forward it on your router, or run a standalone Signal Box on a VPS and point `WAYSTATION_RELAY_UDP_ADVERTISE` at it. Also answers STUN. |
+| WebSocket | `/control/v1/relay` on the control endpoint (`WAYSTATION_RELAY_WS`) | Works wherever the control endpoint does, including behind a Cloudflare Tunnel. |
+
+The relay only forwards between a user's own devices and the Station (the same rule as the network map), checks each device's signed identity,
+rejects replays, drops a device the moment it is revoked, and limits every device to `WAYSTATION_RELAY_RATE_KB` KiB/s (default 4096).
+`WAYSTATION_WG_ENDPOINT=off` tells devices not to try the Station's WireGuard port directly (for a Station behind a tunnel).

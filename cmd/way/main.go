@@ -137,7 +137,12 @@ func cmdUp(args []string) error {
 	c := &rider.Client{State: st, Keys: keys, Dir: *dir, Log: func(f string, a ...any) {
 		fmt.Fprintf(os.Stderr, time.Now().Format("15:04:05 ")+f+"\n", a...)
 	}}
+	// The Signal Box connection (REL-1/REL-2) and STUN discovery (NET-5).
+	relay := rider.NewRelayManager(c, tun)
+	c.ExtraEndpoints = relay.ExtraEndpoints
+	go relay.Run(ctx)
 	apply := func(nm *control.Netmap) error {
+		relay.SetInfo(nm.Relay)
 		peers, err := rider.PeersFromNetmap(nm, host, rider.LocalPrefixes())
 		if err != nil {
 			return err
