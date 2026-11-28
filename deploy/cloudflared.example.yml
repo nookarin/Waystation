@@ -1,0 +1,23 @@
+# Ingress rules to ADD to the cloudflared you already run. Do not replace your
+# existing rules: put these two ahead of your catch-all (http_status:404) rule,
+# and keep your other project's hostname/path rules as they are.
+#
+# If your tunnel is managed in the Cloudflare Zero Trust dashboard instead of a
+# local config file, add the same two entries as "Published application routes":
+#   nookarin.dev  path  ^/waystation/control/   ->  HTTP  <nas-address>:18081
+#   nookarin.dev  path  ^/waystation(/|$)        ->  HTTP  <nas-address>:18080
+# Order matters: the /control/ route must come first.
+#
+# <nas-address> is how the cloudflared CONTAINER reaches the host: the host's LAN
+# IP, or host.docker.internal when the container has
+#   extra_hosts: ["host.docker.internal:host-gateway"]
+# (Waystation uses host networking, so it is not on a Docker network).
+ingress:
+  - hostname: nookarin.dev
+    path: ^/waystation/control/
+    service: http://host.docker.internal:18081
+  - hostname: nookarin.dev
+    path: ^/waystation(/|$)
+    service: http://host.docker.internal:18080
+  # ... your existing rules ...
+  - service: http_status:404

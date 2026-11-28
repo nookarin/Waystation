@@ -1,0 +1,26 @@
+services:
+  waystation:
+    image: ghcr.io/nookarin/waystation:latest
+    container_name: waystation
+    network_mode: host          # required for Whistle (Wake-on-LAN) and LAN discovery
+    restart: unless-stopped
+    volumes:
+      - ./data:/data            # SQLite + keys (+ /data/lockers in a later release)
+    environment:
+      # --- addresses (see the port table in README.md) ---
+      # WAYSTATION_BOARD_ADDR: ":8080"          # Departures Board on the LAN ("off" = mesh only)
+      # WAYSTATION_CONTROL_ADDR: ":8081"        # public control endpoint
+      # WAYSTATION_TLS_ADDR: ":8443"            # HTTPS with the Station's own CA ("off" disables)
+      # WAYSTATION_TLS_HOSTS: "nas.lan"         # extra names/IPs for the certificate
+      # WAYSTATION_MAX_UPLOAD_MB: "0"           # cap for one resumable upload (0 = unlimited)
+      # WAYSTATION_WG_PORT: "51820"             # WireGuard (UDP)
+      # --- mesh ---
+      # WAYSTATION_MESH_CIDR: "10.77.0.0/16"
+      # The address Riders use to reach the control endpoint. Set this to the
+      # name/IP your devices can actually reach, e.g. http://nas.lan:8081
+      WAYSTATION_PUBLIC_URL: ""
+      # --- reserved for a later release (automatic HTTPS) ---
+      WAYSTATION_DOMAIN: ""
+      WAYSTATION_DNS_PROVIDER: ""
+    # No ports: section needed with host networking.
+    # Never mount the Docker socket and never run privileged: Waystation needs neither.

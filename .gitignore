@@ -1,0 +1,33 @@
+# secrets and local state
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.db.bak-*
+data/
+station-keys.json
+keys.json
+
+# build output
+/bin/
+/dist/
+# the dashboard is built from web/app (npm run build); only the placeholder is tracked
+/web/dist/*
+!/web/dist/.gitkeep
+/web/app/node_modules/
+*.exe
+*.test
+coverage.out
+
+# editor / tooling
+.vscode/
+.idea/
+.claude/
+
+# private planning document (not part of the repository)
+PRD.md
+
+# stray plugin state written when a tool variable was unset
+/undefined/

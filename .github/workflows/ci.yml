@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: lint, unit, fuzz, scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/app/package-lock.json
+
+      - name: Dashboard (typecheck, unit tests, build)
+        run: make web
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit tests (race detector)
+        run: go test -race -count=1 ./...
+
+      - name: Fuzz (short)
+        run: make fuzz
+
+      - uses: golangci/golangci-lint-action@v6
+
+      # TODO(phase 5): pin these tool versions (supply-chain policy, PRD 6.1).
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: gosec
+        run: go run github.com/securego/gosec/v2/cmd/gosec@latest -quiet ./...
+
+  integration:
+    name: mesh integration (network namespaces)
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Phase 1 acceptance test (needs root for namespaces and TUN)
+        run: sudo -E env "PATH=$PATH" go test -tags integration -count=1 -v -timeout 300s ./test/integration/
+
+  docker:
+    name: container image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build (amd64 + arm64, not pushed)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build amd64 and smoke test
+        run: |
+          docker build -f deploy/Dockerfile -t waystation:ci .
+          docker run -d --name ws --network host -e WAYSTATION_BOARD_ADDR=:18080 -e WAYSTATION_CONTROL_ADDR=:18081 waystation:ci
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18080/ | grep -q Waystation; then echo "dashboard served"; exit 0; fi
+            sleep 1
+          done
+          docker logs ws
+          exit 1
+
+  no-ai-attribution:
+    name: reject AI attribution in commits
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Reject AI attribution
+        run: |
+          if git log --format=%B ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }} \
+            | grep -iE 'co-authored-by:.*(claude|anthropic)|generated with.*claude|claude-session:'; then
+            echo "AI attribution found in commit messages"; exit 1
+          fi

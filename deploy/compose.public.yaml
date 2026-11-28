@@ -1,0 +1,24 @@
+# Override for publishing Waystation at https://nookarin.dev/waystation through an
+# existing Cloudflare Tunnel (cloudflared) that already runs on this NAS.
+#
+#   docker compose -f compose.yaml -f compose.public.yaml up -d
+services:
+  waystation:
+    environment:
+      # Ports on the NAS. Change them with WAYSTATION_BOARD_PORT / WAYSTATION_CONTROL_PORT in a .env
+      # file next to this compose file (then update the two cloudflared routes to match).
+      WAYSTATION_BOARD_ADDR: ":${WAYSTATION_BOARD_PORT:-18080}"
+      WAYSTATION_CONTROL_ADDR: ":${WAYSTATION_CONTROL_PORT:-18081}"
+      WAYSTATION_PUBLIC_URL: "https://nookarin.dev/waystation"   # embedded in tickets; Riders append /control/v1/...
+      WAYSTATION_BASE_PATH: "/waystation"
+      WAYSTATION_SECURE_COOKIES: "true"                         # Cloudflare terminates TLS
+      WAYSTATION_ALLOW_PUBLIC_CLIENTS: "true"                   # the Board is reachable from the internet
+      WAYSTATION_CLIENT_IP_HEADER: "CF-Connecting-IP"           # real client address, for rate limits
+      # MUST BE SET. Only proxies listed here may set that header; if it is empty the
+      # header is ignored (loopback only) and every internet client shares one rate-limit
+      # bucket. List the single address of the cloudflared container, as a /32:
+      #   docker inspect <cloudflared-container> --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}'
+      # then append /32 (e.g. 172.18.0.2/32). If cloudflared uses network_mode: host, clear
+      # this (loopback is then trusted). Re-check it if the container is recreated; waystationd
+      # logs "client IP header present from untrusted peer <ip>" when it is wrong.
+      WAYSTATION_TRUSTED_PROXIES: "172.18.0.2/32"               # CHANGE ME to your cloudflared container's address

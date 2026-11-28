@@ -1,0 +1,13 @@
+# Keep the build context small and stop host artefacts (a Windows node_modules,
+# a stale dashboard build) from overriding what the image builds itself.
+.git
+.github
+bin
+PRD.md
+web/app/node_modules
+web/dist
+**/node_modules
+**/*.exe
+**/*.db
+data
+undefined
