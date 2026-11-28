@@ -242,15 +242,28 @@ func (b *Bind) filter(fn conn.ReceiveFunc) conn.ReceiveFunc {
 			if b.intercept(packets[i][:sizes[i]], eps[i]) {
 				continue
 			}
-			if kept != i { // swap so each slot keeps its own buffer
-				packets[kept], packets[i] = packets[i], packets[kept]
-				sizes[kept], sizes[i] = sizes[i], sizes[kept]
-				eps[kept], eps[i] = eps[i], eps[kept]
+			if kept != i {
+				// Move the bytes, not the slice headers. wireguard-go reads packet
+				// i from its own buffer array (bufsArrs[i]), not from the slices it
+				// passed us, and hands those buffers to its decrypt workers; swapping
+				// headers would leave it parsing the intercepted datagram and make a
+				// later receive overwrite a buffer another goroutine is decrypting.
+				sizes[kept] = copy(packets[kept], packets[i][:sizes[i]])
+				eps[kept] = eps[i]
 			}
 			kept++
 		}
 		return kept, err
 	}
+}
+
+// isWireGuardMessage reports whether p starts with a WireGuard message type
+// (1-4, followed by three zero bytes). stun.IsMessage only looks at length and
+// the magic cookie at bytes 4-8, which in a WireGuard data packet is a random
+// receiver index; without this a session whose index happened to equal the
+// cookie would lose all its packets.
+func isWireGuardMessage(p []byte) bool {
+	return len(p) >= 4 && p[0] >= 1 && p[0] <= 4 && p[1] == 0 && p[2] == 0 && p[3] == 0
 }
 
 func (b *Bind) intercept(p []byte, ep conn.Endpoint) bool {
@@ -279,7 +292,7 @@ func (b *Bind) intercept(p []byte, ep conn.Endpoint) bool {
 			}
 		}
 		return true
-	case stun.IsMessage(p):
+	case !isWireGuardMessage(p) && stun.IsMessage(p):
 		var m stun.Message
 		m.Raw = append([]byte(nil), p...)
 		if m.Decode() != nil {

@@ -409,8 +409,8 @@ func (c *Client) Run(ctx context.Context, apply func(*control.Netmap) error) err
 		}
 		if errors.Is(err, ErrKeyExpired) {
 			// Keep trying slowly: once the owner renews the device it comes back
-			// without a restart.
-			c.logf("%v", err)
+			// without a restart. (The error text, with the renewal instructions,
+			// is logged once by the line below.)
 			backoff = 30 * time.Second
 		}
 		if time.Since(started) > time.Minute && !errors.Is(err, ErrKeyExpired) {

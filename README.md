@@ -208,3 +208,7 @@ The relay has two transports, and a device uses UDP first, then WebSocket:
 The relay only forwards between a user's own devices and the Station (the same rule as the network map), checks each device's signed identity,
 rejects replays, drops a device the moment it is revoked, and limits every device to `WAYSTATION_RELAY_RATE_KB` KiB/s (default 4096).
 `WAYSTATION_WG_ENDPOINT=off` tells devices not to try the Station's WireGuard port directly (for a Station behind a tunnel).
+
+Behind a proxy or tunnel such as `cloudflared`, set `WAYSTATION_CLIENT_IP_HEADER` and `WAYSTATION_TRUSTED_PROXIES` as described above. The
+WebSocket relay limits connection attempts per client address, and without them every device appears to come from the proxy and shares one
+budget, so many devices reconnecting at once (after a Station restart) would be turned away with HTTP 429 and have to back off.

@@ -32,7 +32,7 @@ export function DevicesPage({ state }: { state: State }) {
         {devices.isError && <p className="error" role="alert">{devices.error.message}</p>}
         {devices.data?.length === 0 && <p className="muted">No devices yet. Add one below.</p>}
         <ul className="list">
-          {devices.data?.map((d) => <DeviceRow key={d.id} d={d} admin={admin} showOwner={all} canWake={!!wake?.available} onChange={refresh} />)}
+          {devices.data?.map((d) => <DeviceRow key={d.id} d={d} admin={admin} expiry={state.key_expiry !== false} showOwner={all} canWake={!!wake?.available} onChange={refresh} />)}
         </ul>
       </section>
       <AddDevice />
@@ -40,9 +40,10 @@ export function DevicesPage({ state }: { state: State }) {
   );
 }
 
-function DeviceRow({ d, admin, showOwner, canWake, onChange }: { d: Device; admin: boolean; showOwner: boolean; canWake: boolean; onChange: () => void }) {
+function DeviceRow({ d, admin, expiry, showOwner, canWake, onChange }: { d: Device; admin: boolean; expiry: boolean; showOwner: boolean; canWake: boolean; onChange: () => void }) {
   const [editing, setEditing] = useState(false);
-  const keys = keyStatus(d.key_expires_at);
+  // With expiry switched off Station-wide there is nothing to show or renew.
+  const keys = expiry ? keyStatus(d.key_expires_at) : ({ state: 'hidden' } as const);
   const renew = useMutation({ mutationFn: () => api('POST', `devices/${d.id}/renew`, {}), onSuccess: onChange });
   const toggleExpiry = useMutation({
     mutationFn: () => api('PUT', `devices/${d.id}/key-expiry`, { enabled: keys.state === 'never' }),
@@ -97,11 +98,11 @@ function DeviceRow({ d, admin, showOwner, canWake, onChange }: { d: Device; admi
       <div className="actions">
         <button disabled={!canWake || !d.mac || wake.isPending} onClick={() => wake.mutate()}
           title={!d.mac ? 'Add a MAC address first' : !canWake ? 'Whistle is unavailable on this Station' : 'Send Wake-on-LAN'}>Wake</button>
-        {keys.state !== 'never' && (
+        {keys.state !== 'never' && keys.state !== 'hidden' && (
           <button className={keys.state === 'expired' ? '' : 'ghost'} disabled={renew.isPending} onClick={() => renew.mutate()}
             title="Re-authenticate this device: its keys are valid for a fresh period">Renew</button>
         )}
-        {admin && (
+        {admin && keys.state !== 'hidden' && (
           <button className="ghost" disabled={toggleExpiry.isPending} onClick={() => toggleExpiry.mutate()}
             title="Admins can stop a device's keys from expiring, for example a server nobody visits">
             {keys.state === 'never' ? 'Turn expiry on' : 'Turn expiry off'}

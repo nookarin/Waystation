@@ -39,6 +39,12 @@ type Client struct {
 	once sync.Once
 	err  atomic.Value // error
 
+	// Handshake plumbing: the read loop is running from the start and routes
+	// the hub's replies here until the connection is ready.
+	hello chan []byte   // HelloOK / Reject frames
+	pong  chan struct{} // ping echoes
+	ready atomic.Bool
+
 	lastSeen atomic.Int64
 	now      func() time.Time
 }
@@ -85,60 +91,88 @@ func DialWS(ctx context.Context, url string, hdr http.Header, sign ed25519.Priva
 	return cl, nil
 }
 
-func handshake(ctx context.Context, l link, sign ed25519.PrivateKey, wg [32]byte, retry bool) (*Client, error) {
+// handshake joins the Signal Box. Over UDP (verify) a HelloOK is not trusted
+// until a ping with its cookie has been echoed: every Hello the hub processes
+// replaces the previous session and its cookie, so after a retry a late reply
+// to an earlier Hello would otherwise hand us a cookie the hub no longer knows
+// and the connection would be silently dead.
+func handshake(ctx context.Context, l link, sign ed25519.PrivateKey, wg [32]byte, verify bool) (*Client, error) {
 	tries := 1
-	if retry {
+	if verify {
 		tries = helloRetries // UDP can lose the Hello or the reply
 	}
-	reply := make(chan []byte, 1)
-	rerr := make(chan error, 1)
-	go func() {
-		for {
-			b, err := l.read()
-			if err != nil {
-				rerr <- err
-				return
-			}
-			if len(b) > 0 && (b[0] == TypeHelloOK || b[0] == TypeReject) {
-				reply <- b
-				return
-			}
-		}
-	}()
+	c := &Client{l: l, rx: make(chan Packet, 512), done: make(chan struct{}), now: time.Now,
+		hello: make(chan []byte, 8), pong: make(chan struct{}, 4)}
+	c.lastSeen.Store(c.now().UnixNano())
+	go c.readLoop()
+
+	fail := func(err error) (*Client, error) {
+		c.fail(err)
+		return nil, err
+	}
 	for i := 0; i < tries; i++ {
 		var nonce [16]byte
 		if _, err := rand.Read(nonce[:]); err != nil {
-			return nil, err
+			return fail(err)
 		}
 		if err := l.write(EncodeHello(sign, wg, nonce, time.Now())); err != nil {
-			return nil, err
+			return fail(err)
 		}
-		select {
-		case b := <-reply:
-			if b[0] == TypeReject {
-				why := byte(0)
-				if len(b) > 1 {
-					why = b[1]
+		timeout := time.After(helloWait)
+	attempt:
+		for {
+			select {
+			case b := <-c.hello:
+				if b[0] == TypeReject {
+					why := byte(0)
+					if len(b) > 1 {
+						why = b[1]
+					}
+					return fail(fmt.Errorf("%w (reason %d)", ErrRejected, why))
 				}
-				return nil, fmt.Errorf("%w (reason %d)", ErrRejected, why)
+				cookie, id, err := DecodeHelloOK(b)
+				if err != nil {
+					return fail(err)
+				}
+				c.cookie, c.id = cookie, id
+				if !verify {
+					c.start()
+					return c, nil
+				}
+				// Does the hub know this cookie? Only the newest session's does.
+				for len(c.pong) > 0 {
+					<-c.pong
+				}
+				if err := l.write(EncodePing(cookie)); err != nil {
+					return fail(err)
+				}
+				select {
+				case <-c.pong:
+					c.start()
+					return c, nil
+				case <-time.After(helloWait):
+					break attempt // stale cookie or lost echo: send a fresh Hello
+				case <-c.done:
+					return nil, c.Err()
+				case <-ctx.Done():
+					return fail(ctx.Err())
+				}
+			case <-timeout:
+				break attempt
+			case <-c.done:
+				return nil, c.Err()
+			case <-ctx.Done():
+				return fail(ctx.Err())
 			}
-			cookie, id, err := DecodeHelloOK(b)
-			if err != nil {
-				return nil, err
-			}
-			c := &Client{l: l, cookie: cookie, id: id, rx: make(chan Packet, 512), done: make(chan struct{}), now: time.Now}
-			c.lastSeen.Store(c.now().UnixNano())
-			go c.readLoop()
-			go c.pingLoop()
-			return c, nil
-		case err := <-rerr:
-			return nil, err
-		case <-time.After(helloWait):
-		case <-ctx.Done():
-			return nil, ctx.Err()
 		}
 	}
-	return nil, errors.New("signalbox: no reply to hello")
+	return fail(errors.New("signalbox: no reply to hello"))
+}
+
+// start marks the connection ready and begins keepalives.
+func (c *Client) start() {
+	c.ready.Store(true)
+	go c.pingLoop()
 }
 
 // ID is this device's relay id as the hub knows it.
@@ -197,9 +231,23 @@ func (c *Client) readLoop() {
 			case c.rx <- Packet{Src: src, Payload: payload}:
 			default: // consumer is behind: drop
 			}
-		case len(b) > 0 && b[0] == TypeReject:
-			c.fail(ErrRejected)
-			return
+		case len(b) > 0 && b[0] == TypePing:
+			select {
+			case c.pong <- struct{}{}:
+			default:
+			}
+		case len(b) > 0 && (b[0] == TypeHelloOK || b[0] == TypeReject):
+			if !c.ready.Load() {
+				select { // still handshaking: the handshake decides
+				case c.hello <- b:
+				default:
+				}
+				continue
+			}
+			if b[0] == TypeReject {
+				c.fail(ErrRejected) // the hub removed us (revoked or expired)
+				return
+			}
 		}
 	}
 }

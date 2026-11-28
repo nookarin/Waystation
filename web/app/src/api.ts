@@ -20,6 +20,8 @@ export interface State {
   control_url?: string;
   whistle?: { available: boolean; reason?: string };
   lockers: boolean;
+  /** False when the Station runs with device key expiry switched off. */
+  key_expiry?: boolean;
   ca_fingerprint?: string;
 }
 

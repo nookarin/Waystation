@@ -70,6 +70,33 @@ func TestHelloIsRateLimitedPerDevice(t *testing.T) {
 	}
 }
 
+// A device's WireGuard key is sent in clear in its Hello, so anyone who has seen
+// one can send forged Hellos for it. Those must not use up the budget the real
+// device needs to log in.
+func TestForgedHellosCannotLockTheRealDeviceOut(t *testing.T) {
+	victim, attacker := newDev(t, "u1"), newDev(t, "u2")
+	hub := NewHub(Config{Auth: newAuth(victim, attacker)})
+
+	for i := 0; i < 100; i++ { // garbage signed with the wrong key, claiming the victim's key
+		var n [16]byte
+		n[0], n[1] = byte(i), 1
+		forged := EncodeHello(attacker.sign, victim.wg, n, time.Now())
+		if s, reply := hub.Hello(forged, newSink()); s != nil || reply[1] != RejectBadSig {
+			t.Fatalf("forged hello %d: session=%v reply=%v", i, s, reply)
+		}
+	}
+	f, _ := hello(victim, time.Now())
+	if s, reply := hub.Hello(f, newSink()); s == nil {
+		t.Fatalf("100 forged Hellos locked the real device out: %v", reply)
+	}
+	hub.nmu.Lock()
+	n := len(hub.nonces)
+	hub.nmu.Unlock()
+	if n != 1 {
+		t.Fatalf("forged Hellos left %d nonces behind; only the verified one should be stored", n)
+	}
+}
+
 // Unknown keys are answered with two bytes and never touch the per-address table,
 // so a spoofed flood of them cannot fill it.
 func TestUnknownKeyHellosDoNotTouchTheAddressTable(t *testing.T) {

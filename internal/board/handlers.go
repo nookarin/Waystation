@@ -24,6 +24,9 @@ type stateResp struct {
 	// Whistle tells the dashboard whether Wake-on-LAN can work (UI-5).
 	Whistle *whistleState `json:"whistle,omitempty"`
 	Lockers bool          `json:"lockers"`
+	// KeyExpiry is false when the Station runs with device key expiry switched
+	// off, so the dashboard can hide the renew and expiry controls (DEV-5).
+	KeyExpiry bool `json:"key_expiry"`
 	// CAFingerprint is set when the Station serves HTTPS with its own CA.
 	CAFingerprint string `json:"ca_fingerprint,omitempty"`
 	BasePath      string `json:"base_path,omitempty"`
@@ -60,6 +63,7 @@ func (b *Board) handleState(w http.ResponseWriter, r *http.Request) {
 		ok, why := whistle.Available()
 		resp.Whistle = &whistleState{Available: ok, Reason: why}
 		resp.Lockers = b.cfg.Lockers != nil
+		resp.KeyExpiry = b.cfg.Devices.KeyLifetime() > 0
 		if b.cfg.TLS != nil {
 			resp.CAFingerprint = b.cfg.TLS.Fingerprint()
 		}
@@ -273,6 +277,10 @@ func (b *Board) handleDeviceRenew(w http.ResponseWriter, r *http.Request, a *aut
 		return
 	}
 	if err := b.cfg.Devices.Renew(r.Context(), d.ID); err != nil {
+		if errors.Is(err, devices.ErrExpiryDisabled) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		b.accountErr(w, err)
 		return
 	}
@@ -303,6 +311,10 @@ func (b *Board) handleDeviceKeyExpiry(w http.ResponseWriter, r *http.Request, a 
 		return
 	}
 	if err := b.cfg.Devices.SetKeyExpiry(r.Context(), d.ID, *body.Enabled); err != nil {
+		if errors.Is(err, devices.ErrExpiryDisabled) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		b.accountErr(w, err)
 		return
 	}

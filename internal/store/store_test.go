@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOpenMigratesAndUsesWAL(t *testing.T) {
@@ -93,8 +94,9 @@ func undoLatestMigration(t *testing.T, st *Store) {
 	}
 }
 
-// Existing devices get the default 180-day lifetime from their enrollment date,
-// so upgrading never locks anyone out, and revoked devices stay untouched.
+// Existing devices get a full 180-day lifetime counted from the upgrade, so
+// upgrading never locks anyone out (even a device enrolled years ago), and
+// revoked devices stay untouched.
 func TestDeviceExpiryMigrationBackfills(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "w.db")
 	st, _ := Open(path)
@@ -124,8 +126,11 @@ func TestDeviceExpiryMigrationBackfills(t *testing.T) {
 	if err := st2.DB.QueryRowContext(ctx, `SELECT key_expires_at FROM devices WHERE id = 'd1'`).Scan(&live); err != nil {
 		t.Fatal(err)
 	}
-	if live == nil || *live != 1_000_000+180*24*3600 {
-		t.Fatalf("live device expiry = %v, want enrollment + 180 days", live)
+	// The device was enrolled in 1970; a backfill counted from enrolment would
+	// already be in the past and lock it out on the first start.
+	want := time.Now().Add(180 * 24 * time.Hour).Unix()
+	if live == nil || *live < want-60 || *live > want+60 {
+		t.Fatalf("live device expiry = %v, want about now + 180 days (%d)", live, want)
 	}
 	if err := st2.DB.QueryRowContext(ctx, `SELECT key_expires_at FROM devices WHERE id = 'd2'`).Scan(&revoked); err != nil {
 		t.Fatal(err)

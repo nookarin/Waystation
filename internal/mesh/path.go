@@ -55,6 +55,13 @@ type pathPeer struct {
 	nextProbe  time.Time // next upgrade probe while relayed
 	probeEvery time.Duration
 	rotate     int
+
+	// What WireGuard itself reports, refreshed every tick. WireGuard moves a
+	// peer's endpoint when it receives an authenticated packet from a new
+	// address (roaming), so this can differ from what we last set.
+	sawStats    bool
+	liveRelayed bool
+	liveEP      netip.AddrPort
 }
 
 type pendingProbe struct {
@@ -104,9 +111,17 @@ func (m *PathManager) SetPeers(peers []Peer) error {
 	for _, p := range peers {
 		pp := m.peers[p.PublicKey]
 		cur, known := m.core.currentPeer(p.PublicKey)
-		if pp != nil && known && sameAddrs(pp.cands, p.Candidates) && pp.relayID == p.RelayID {
-			// Unchanged: keep whatever path is live.
+		if pp != nil && known && pp.relayID == p.RelayID && (cur.ViaRelay || cur.Endpoint.IsValid()) {
+			// Already running: keep whatever path is live. A changed address list
+			// (a new STUN address, a renewed DHCP lease, the relay reconnecting)
+			// must not throw away a working direct tunnel; the new candidates
+			// are probed soon, and a live path that is no longer valid fails its
+			// own liveness check and falls back to the relay.
 			p.Endpoint, p.ViaRelay = cur.Endpoint, cur.ViaRelay
+			if !sameAddrs(pp.cands, p.Candidates) {
+				pp.cands = p.Candidates
+				pp.nextProbe, pp.probeEvery = now, m.ProbeMin
+			}
 		} else {
 			pp = m.newPeer(p, now)
 			switch {
@@ -171,6 +186,14 @@ func (m *PathManager) tick() {
 		st := stats[key]
 		cur, _ := m.core.currentPeer(key)
 
+		// Trust what WireGuard reports over our own record: it follows roaming.
+		pp.sawStats, pp.liveRelayed, pp.liveEP = true, st.Relayed(), netip.AddrPort{}
+		if !st.Relayed() {
+			if ap, err := netip.ParseAddrPort(st.Endpoint); err == nil {
+				pp.liveEP = ap
+			}
+		}
+
 		if st.Relayed() {
 			if len(pp.cands) > 0 && !now.Before(pp.nextProbe) {
 				acts = append(acts, pathAction{key: key, probe: pp.cands})
@@ -194,9 +217,9 @@ func (m *PathManager) tick() {
 		failing := now.Sub(pp.lastAlive) > m.DirectGrace ||
 			(neverAlive && haveRelay && relayAt.After(pp.since)) // the relay came up after this endpoint was chosen
 		if !failing {
-			if cur.Endpoint.IsValid() && now.Sub(pp.lastCheck) >= checkEvery {
+			if pp.liveEP.IsValid() && now.Sub(pp.lastCheck) >= checkEvery {
 				pp.lastCheck = now
-				acts = append(acts, pathAction{key: key, probe: []netip.AddrPort{cur.Endpoint}})
+				acts = append(acts, pathAction{key: key, probe: []netip.AddrPort{pp.liveEP}})
 			}
 			continue
 		}
@@ -268,15 +291,24 @@ func (m *PathManager) onAck(tok [8]byte, from netip.AddrPort) {
 		return
 	}
 	now := m.now()
-	if !cur.ViaRelay {
+
+	// Which path is the peer on right now? Prefer what WireGuard reported at the
+	// last tick (it follows roaming) to our own record of what we set.
+	m.mu.Lock()
+	pp := m.peers[p.key]
+	relayedNow, liveEP := cur.ViaRelay, cur.Endpoint
+	if pp != nil && pp.sawStats {
+		relayedNow, liveEP = pp.liveRelayed, pp.liveEP
+	}
+	if !relayedNow {
 		// A liveness probe on the current direct path.
-		m.mu.Lock()
-		if pp := m.peers[p.key]; pp != nil && cur.Endpoint == p.cand {
+		if pp != nil && liveEP == p.cand {
 			pp.lastAlive = now
 		}
 		m.mu.Unlock()
 		return
 	}
+	m.mu.Unlock()
 	cur.ViaRelay, cur.Endpoint = false, p.cand
 	if err := m.core.setEndpoint(p.key, cur); err != nil {
 		return

@@ -96,7 +96,7 @@ type Hub struct {
 	nonces map[[16]byte]time.Time
 
 	hmu      sync.Mutex
-	helloLim map[[32]byte]*rate.Limiter
+	helloLim map[[32]byte]*helloBudget
 
 	packets, bytes, limited, denied, badHello atomic.Uint64
 }
@@ -113,7 +113,7 @@ func NewHub(cfg Config) *Hub {
 		byID:     map[ID]*Session{},
 		byCookie: map[[CookieLen]byte]*Session{},
 		nonces:   map[[16]byte]time.Time{},
-		helloLim: map[[32]byte]*rate.Limiter{},
+		helloLim: map[[32]byte]*helloBudget{},
 	}
 }
 
@@ -149,18 +149,35 @@ func (h *Hub) Precheck(frame []byte) bool {
 	return ok
 }
 
-// allowDeviceHello limits how often one enrolled device may attempt a Hello
-// (1 per second sustained, burst 5). Only identified keys reach this, so the
-// table is bounded by the number of enrolled devices.
-func (h *Hub) allowDeviceHello(wg [32]byte, now time.Time) bool {
+// helloBudget is a device's two Hello limiters. Only identified keys get one,
+// so the table is bounded by the number of enrolled devices.
+type helloBudget struct {
+	verify  *rate.Limiter // signature checks, charged before verifying
+	session *rate.Limiter // accepted Hellos, charged after verifying
+}
+
+func (h *Hub) budget(wg [32]byte) *helloBudget {
+	b := h.helloLim[wg]
+	if b == nil {
+		b = &helloBudget{
+			verify:  rate.NewLimiter(200, 400), // ~10 ms of CPU a second at most
+			session: rate.NewLimiter(1, 5),     // a genuine device reconnects rarely
+		}
+		h.helloLim[wg] = b
+	}
+	return b
+}
+
+func (h *Hub) allowVerify(wg [32]byte, now time.Time) bool {
 	h.hmu.Lock()
 	defer h.hmu.Unlock()
-	l := h.helloLim[wg]
-	if l == nil {
-		l = rate.NewLimiter(1, 5)
-		h.helloLim[wg] = l
-	}
-	return l.AllowN(now, 1)
+	return h.budget(wg).verify.AllowN(now, 1)
+}
+
+func (h *Hub) allowSession(wg [32]byte, now time.Time) bool {
+	h.hmu.Lock()
+	defer h.hmu.Unlock()
+	return h.budget(wg).session.AllowN(now, 1)
 }
 
 var errReplay = errors.New("signalbox: stale or replayed hello")
@@ -205,14 +222,22 @@ func (h *Hub) Hello(frame []byte, sink Sink) (*Session, []byte) {
 		return reject(RejectUnknown)
 	}
 	now := h.cfg.Now()
-	// Per-device limit, before the signature check: one enrolled device cannot
-	// burn CPU on verification, nor fill the shared replay table, however many
-	// source addresses it spoofs.
-	if !h.allowDeviceHello(hello.WG, now) {
+	// Two budgets per device, because a Hello cannot be told from a forgery until
+	// its signature is checked, and a device's WireGuard key is not secret (it
+	// is sent in clear in every Hello). A generous cap bounds the CPU spent on
+	// verification; the tight success limit below is charged only after a
+	// signature verifies, so forged Hellos cannot use it up and lock the real
+	// device out.
+	if !h.allowVerify(hello.WG, now) {
 		return reject(RejectRate)
 	}
 	if !hello.Verify(pub) {
 		return reject(RejectBadSig)
+	}
+	// Only a verified Hello counts here: one enrolled device cannot fill the
+	// shared replay table (nor churn sessions) however fast it tries.
+	if !h.allowSession(hello.WG, now) {
+		return reject(RejectRate)
 	}
 	// The signature is checked before the nonce is stored, so only enrolled
 	// devices can fill the replay table.

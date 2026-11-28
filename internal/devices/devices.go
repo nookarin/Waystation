@@ -23,13 +23,15 @@ import (
 
 // Errors.
 var (
-	ErrNotFound    = errors.New("device not found")
-	ErrNameTaken   = errors.New("you already have a device with that name")
-	ErrBadName     = errors.New("device name must be 1-63 characters: lowercase letters, digits and '-'")
-	ErrBadKey      = errors.New("invalid public key")
-	ErrBadMAC      = errors.New("invalid MAC address")
-	ErrBadEndpoint = errors.New("invalid endpoint")
-	ErrMeshFull    = errors.New("mesh address range is full")
+	ErrNotFound = errors.New("device not found")
+	// ErrExpiryDisabled: the Station runs with device key expiry switched off.
+	ErrExpiryDisabled = errors.New("device key expiry is switched off on this Station")
+	ErrNameTaken      = errors.New("you already have a device with that name")
+	ErrBadName        = errors.New("device name must be 1-63 characters: lowercase letters, digits and '-'")
+	ErrBadKey         = errors.New("invalid public key")
+	ErrBadMAC         = errors.New("invalid MAC address")
+	ErrBadEndpoint    = errors.New("invalid endpoint")
+	ErrMeshFull       = errors.New("mesh address range is full")
 )
 
 // Device is one enrolled machine. It belongs to exactly one user (DEV-3).
@@ -272,6 +274,18 @@ func (s *Service) allocate(ctx context.Context, tx *sql.Tx) (netip.Addr, error) 
 
 const cols = `id, user_id, name, wg_public, sign_public, mesh_ip, mac, endpoints, created_at, last_seen, revoked_at, key_expires_at`
 
+// scanOne reads a device and applies the Station-wide expiry setting: when
+// expiry is switched off for the whole Station (lifetime 0), stored expiry
+// dates are ignored rather than enforced, and come back into force if it is
+// switched on again.
+func (s *Service) scanOne(sc interface{ Scan(...any) error }) (*Device, error) {
+	d, err := scan(sc)
+	if err == nil && s.keyLifetime <= 0 {
+		d.KeyExpiresAt = nil
+	}
+	return d, err
+}
+
 func scan(sc interface{ Scan(...any) error }) (*Device, error) {
 	var d Device
 	var eps string
@@ -298,7 +312,7 @@ func scan(sc interface{ Scan(...any) error }) (*Device, error) {
 
 // Get returns a device (revoked or not).
 func (s *Service) Get(ctx context.Context, id string) (*Device, error) {
-	d, err := scan(s.db.QueryRowContext(ctx, `SELECT `+cols+` FROM devices WHERE id = ?`, id))
+	d, err := s.scanOne(s.db.QueryRowContext(ctx, `SELECT `+cols+` FROM devices WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -313,7 +327,7 @@ func (s *Service) list(ctx context.Context, where string, args ...any) ([]*Devic
 	defer rows.Close()
 	out := []*Device{}
 	for rows.Next() {
-		d, err := scan(rows)
+		d, err := s.scanOne(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -327,6 +341,9 @@ func (s *Service) list(ctx context.Context, where string, args ...any) ([]*Devic
 // and with unexpired keys (DEV-4, DEV-5). Every consumer that decides who may
 // see or reach whom (netmaps, the relay, the Station's own peers) uses this.
 func (s *Service) ListActive(ctx context.Context) ([]*Device, error) {
+	if s.keyLifetime <= 0 { // expiry is off Station-wide
+		return s.list(ctx, `WHERE revoked_at IS NULL`)
+	}
 	return s.list(ctx, `WHERE revoked_at IS NULL AND (key_expires_at IS NULL OR key_expires_at > ?)`, s.now().Unix())
 }
 
@@ -334,6 +351,11 @@ func (s *Service) ListActive(ctx context.Context) ([]*Device, error) {
 // lifetime from now (or indefinitely if expiry is off). Callers must have
 // authenticated the owner or an admin first.
 func (s *Service) Renew(ctx context.Context, id string) error {
+	if s.keyLifetime <= 0 {
+		// Writing "no expiry" here would silently exempt the device for good,
+		// even after expiry is switched back on.
+		return ErrExpiryDisabled
+	}
 	var expires any
 	if e := s.expiryFrom(s.now()); e != nil {
 		expires = e.Unix()
