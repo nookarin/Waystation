@@ -445,6 +445,11 @@ func equalStrings(a, b []string) bool {
 	return true
 }
 
+// LocalAddrs lists this machine's interface addresses. Go cannot enumerate
+// interfaces on Android 11 and later (netlink is blocked for apps), so the
+// Android app replaces it with the addresses Android reports.
+var LocalAddrs = net.InterfaceAddrs
+
 // LocalEndpoints lists this machine's usable IPv4 addresses with the given
 // UDP port, excluding loopback, link-local and addresses inside `exclude`
 // (the mesh itself).
@@ -453,7 +458,7 @@ func LocalEndpoints(port int, exclude netip.Prefix) []string {
 	if port < 1 || port > 65535 {
 		return out
 	}
-	addrs, err := net.InterfaceAddrs()
+	addrs, err := LocalAddrs()
 	if err != nil {
 		return out
 	}
@@ -637,7 +642,7 @@ func PickEndpoint(local []netip.Prefix, eps []string) netip.AddrPort {
 // LocalPrefixes lists this machine's IPv4 interface prefixes.
 func LocalPrefixes() []netip.Prefix {
 	var out []netip.Prefix
-	addrs, _ := net.InterfaceAddrs()
+	addrs, _ := LocalAddrs()
 	for _, a := range addrs {
 		if ipn, ok := a.(*net.IPNet); ok {
 			if p, ok := netip.AddrFromSlice(ipn.IP); ok && p.Unmap().Is4() {

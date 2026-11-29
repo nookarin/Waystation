@@ -9,7 +9,7 @@ reach your own things from anywhere without exposing a login page to the interne
 > Wake-on-LAN (Whistle), local HTTPS, NAT traversal (STUN, hole punching), the relay (Signal Box, over UDP and
 > WebSocket), device key expiry and ticket QR codes are built. They are tested on loopback and with simulated failures
 > only: the NAT test lab and a real phone-hotspot run have not been done. Mesh name resolution, automatic certificates for
-> real domains and the Android app are not built yet. See [What works today](#what-works-today) and
+> real domains are not built yet. The Android app is written and builds, but has not been run on a phone. See [What works today](#what-works-today) and
 > [the threat model](docs/threat-model.md).
 
 ## Vocabulary
@@ -99,7 +99,8 @@ when the Station looks like it is on a bridge network.
 | Lockers sharing, trash, quotas | Planned |
 | STUN / NAT traversal, Signal Box relay, mesh DNS | Planned |
 | Automatic certificates for your own domain (ACME DNS-01) | Planned |
-| Windows / macOS Riders, Android app | Planned |
+| Android app (`android/`): scan a ticket, VPN toggle, Board in a pinned-CA WebView | Written, builds; not yet tried on a phone |
+| Windows / macOS Riders | Planned |
 
 ### Important limitations right now
 
@@ -143,6 +144,8 @@ tunnels, and checks reachability, isolation and revocation.
 cmd/waystationd   Station        cmd/way   Rider CLI
 internal/         accounts, board, control, devices, identity, lockers, mesh, netutil, rider, routes,
                   station, store, tickets, tlsmgr, whistle
+mobile            Go networking core for Android (gomobile)
+android/          Android app (Kotlin, Compose); see android/README.md
 web/app           Departures Board source (React + TypeScript + Vite)
 web/dist          its build output, embedded into the binary (not committed; `make web` creates it)
 deploy/           Dockerfile, compose.yaml

@@ -191,12 +191,16 @@ func (b *Board) handleTicket(w http.ResponseWriter, r *http.Request, a *authCtx)
 		b.accountErr(w, err)
 		return
 	}
-	str := tickets.Encode(tickets.Payload{
+	pl := tickets.Payload{
 		Station:    b.cfg.ControlURL(r),
 		StationKey: base64Std(b.cfg.Keys.SignPublic),
 		ID:         id,
 		Secret:     secret,
-	})
+	}
+	if b.cfg.TLS != nil && b.cfg.BoardTLSURL != "" {
+		pl.CA, pl.Board = b.cfg.TLS.Fingerprint(), b.cfg.BoardTLSURL
+	}
+	str := tickets.Encode(pl)
 	resp := map[string]any{"ticket": str, "expires_at": exp, "station": b.cfg.ControlURL(r)}
 	// DEV-7: the same ticket as a QR code for the Android app. It is rendered
 	// here so the single-use secret never goes to a third-party QR service.

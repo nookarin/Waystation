@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"os"
 	"os/exec"
 
 	"golang.zx2c4.com/wireguard/tun"
@@ -38,6 +39,32 @@ func NewTunnel(ifName string, priv [32]byte, listenPort int) (*Tunnel, error) {
 	pm := newPathManager(c, nil)
 	go pm.Run(ctx)
 	return &Tunnel{core: c, pm: pm, name: name, cancel: cancel}, nil
+}
+
+// NewTunnelFromFD runs WireGuard on an already-open TUN device. Android's
+// VpnService hands the app such a descriptor: the app creates the interface,
+// assigns the address and routes, and needs no root. The tunnel owns fd.
+func NewTunnelFromFD(fd int, priv [32]byte, listenPort int) (*Tunnel, error) {
+	// The tunnel owns fd even when this fails, so the caller never has to close it.
+	f := os.NewFile(uintptr(fd), "/dev/tun")
+	if err := unixSetNonblock(fd); err != nil {
+		f.Close()
+		return nil, err
+	}
+	t, err := tun.CreateTUNFromFile(f, MTU)
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("use tun descriptor: %w", err)
+	}
+	c, err := newCore(t, priv, listenPort, "(rider-wg) ")
+	if err != nil {
+		t.Close()
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	pm := newPathManager(c, nil)
+	go pm.Run(ctx)
+	return &Tunnel{core: c, pm: pm, name: "tun-fd", cancel: cancel}, nil
 }
 
 // Name returns the interface name.

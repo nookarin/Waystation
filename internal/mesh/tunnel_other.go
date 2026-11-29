@@ -17,6 +17,9 @@ type Tunnel struct{}
 // NewTunnel is unsupported on this platform.
 func NewTunnel(string, [32]byte, int) (*Tunnel, error) { return nil, ErrUnsupported }
 
+// NewTunnelFromFD is unsupported on this platform.
+func NewTunnelFromFD(int, [32]byte, int) (*Tunnel, error) { return nil, ErrUnsupported }
+
 // Name returns "".
 func (t *Tunnel) Name() string { return "" }
 

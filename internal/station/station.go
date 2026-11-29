@@ -191,6 +191,8 @@ func Start(ctx context.Context, cfg Config) (*Station, error) {
 
 	if cfg.TLSAddr != "" {
 		hosts := append([]string{}, cfg.TLSHosts...)
+		// Devices reach the Board by the Station's mesh address, so it must be in the certificate.
+		hosts = append(hosts, s.devices.StationIP().String())
 		if u, err := url.Parse(cfg.PublicURL); err == nil && u.Hostname() != "" {
 			hosts = append(hosts, u.Hostname())
 		}
@@ -208,7 +210,7 @@ func Start(ctx context.Context, cfg Config) (*Station, error) {
 		Accounts: acc, Devices: s.devices, Tickets: tk, Control: s.control, Keys: s.keys,
 		OnChange: s.changed, Relayed: s.relayedDevices, SecureCookies: cfg.SecureCookies, AllowPublicClients: cfg.AllowPublicClients,
 		ClientIPHeader: cfg.ClientIPHeader, TrustedProxies: cfg.TrustedProxies, BasePath: cfg.BasePath,
-		Static: cfg.Static, Log: s.log,
+		Static: cfg.Static, Log: s.log, BoardTLSURL: boardTLSURL(s.tls != nil, cfg.TLSAddr, s.devices.StationIP().String()),
 		ControlURL: func(r *http.Request) string {
 			if cfg.PublicURL != "" {
 				return cfg.PublicURL
@@ -246,6 +248,18 @@ func Start(ctx context.Context, cfg Config) (*Station, error) {
 		}
 		s.serve(ln, netutil.StripBase(cfg.BasePath, s.board.Handler()), "board (mesh)")
 		s.log.Info("mesh up", "mesh_ip", s.devices.StationIP(), "wg_port", cfg.WGPort, "board_port", cfg.MeshBoardPort)
+		// The same HTTPS Board on the mesh: the Android app opens it by the mesh
+		// address and pins the Station's CA (AND-3). The host listener below is
+		// not reachable through the mesh, which has its own network stack.
+		if s.tls != nil {
+			if port := tlsPort(cfg.TLSAddr); port > 0 && port != cfg.MeshBoardPort {
+				mln, err := s.mesh.ListenTCP(port)
+				if err != nil {
+					return fail(fmt.Errorf("mesh HTTPS listener: %w", err))
+				}
+				s.serve(tls.NewListener(mln, s.tls.TLSConfig()), netutil.StripBase(cfg.BasePath, s.board.Handler()), "board (mesh HTTPS)")
+			}
+		}
 	} else {
 		s.log.Warn("mesh disabled")
 		if err := s.syncMesh(ctx); err != nil { // still load the relay's device snapshot
@@ -440,4 +454,29 @@ func (s *Station) close() {
 		s.store.Close()
 		s.store = nil
 	}
+}
+
+// boardTLSURL is the Board's HTTPS address on the mesh, for tickets ("" if off).
+func boardTLSURL(enabled bool, tlsAddr, stationIP string) string {
+	if !enabled || stationIP == "" {
+		return ""
+	}
+	_, port, err := net.SplitHostPort(tlsAddr)
+	if err != nil || port == "" {
+		return ""
+	}
+	return "https://" + net.JoinHostPort(stationIP, port)
+}
+
+// tlsPort is the port in a listen address such as ":8443" (0 if none).
+func tlsPort(addr string) int {
+	_, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil || n < 1 || n > 65535 {
+		return 0
+	}
+	return n
 }

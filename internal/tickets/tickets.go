@@ -10,7 +10,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -25,6 +27,8 @@ const DefaultTTL = 10 * time.Minute
 // used, wrong secret) so callers cannot tell them apart.
 var ErrInvalid = errors.New("invalid or expired ticket")
 
+var fingerprintRE = regexp.MustCompile(`^([0-9A-F]{2}:){31}[0-9A-F]{2}$`)
+
 // Payload is what a ticket string carries: where the Station is, the
 // Station's Ed25519 signing key (pinned by the Rider so it can authenticate
 // everything the Station tells it), and the redemption secret.
@@ -33,6 +37,12 @@ type Payload struct {
 	StationKey string `json:"k"` // base64 Ed25519 public key
 	ID         string `json:"i"`
 	Secret     string `json:"x"` // 128 bits of entropy
+	// CA is the SHA-256 fingerprint (colon-separated hex) of the Station's local
+	// CA, and Board is the Board's HTTPS address on the mesh. Both are optional
+	// and set only when the Station serves HTTPS with its own CA. The Android
+	// app pins the CA from here, because it does not trust user-installed CAs.
+	CA    string `json:"c,omitempty"`
+	Board string `json:"b,omitempty"`
 }
 
 // Encode renders the ticket string.
@@ -61,6 +71,20 @@ func Decode(s string) (Payload, error) {
 	}
 	if p.StationKey == "" || p.ID == "" || p.Secret == "" {
 		return p, errors.New("malformed ticket")
+	}
+	if (p.CA == "") != (p.Board == "") {
+		return p, errors.New("malformed ticket")
+	}
+	if p.Board != "" {
+		// The Android app opens this address and trusts the CA named here, so it
+		// must be an HTTPS address on an IP (a mesh address) and a SHA-256 fingerprint.
+		bu, err := url.Parse(p.Board)
+		if err != nil || bu.Scheme != "https" || net.ParseIP(bu.Hostname()) == nil || bu.User != nil {
+			return p, errors.New("ticket has an invalid board address")
+		}
+		if !fingerprintRE.MatchString(p.CA) {
+			return p, errors.New("ticket has an invalid CA fingerprint")
+		}
 	}
 	return p, nil
 }

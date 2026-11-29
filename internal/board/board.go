@@ -45,6 +45,9 @@ type Config struct {
 	// Relayed reports which devices the Station currently reaches through the
 	// Signal Box rather than directly, keyed by base64 WireGuard public key (UI-3).
 	Relayed func() map[string]bool
+	// BoardTLSURL is the Board's HTTPS address on the mesh, embedded in tickets
+	// together with the CA fingerprint. Empty when HTTPS is off.
+	BoardTLSURL string
 	// ControlURL returns the control-endpoint URL to embed in tickets.
 	ControlURL func(r *http.Request) string
 	// SecureCookies forces the Secure cookie flag (it is always set over TLS).
