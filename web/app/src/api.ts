@@ -39,6 +39,19 @@ export interface Device {
   key_expires_at: string | null;
 }
 
+/** Result of a device's "Test network" (POST devices/{id}/test). */
+export interface NetTest {
+  path: 'direct' | 'relayed' | 'none';
+  endpoint?: string;
+  last_handshake?: string;
+  sent: number;
+  replies: number;
+  rtt_ms: number;
+  verdict: 'ok' | 'slow' | 'degraded' | 'unreachable';
+  control_online: boolean;
+  note: string;
+}
+
 export type KeyStatus =
   | { state: 'never' }
   | { state: 'ok' | 'soon' | 'expired'; days: number };

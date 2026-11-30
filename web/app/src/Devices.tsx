@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, keyStatus, timeAgo, type Device, type State } from './api';
+import { api, keyStatus, timeAgo, type Device, type NetTest, type State } from './api';
 
 interface Ticket { ticket: string; expires_at: string; station: string; qr?: string }
 
@@ -57,6 +57,8 @@ function DeviceRow({ d, admin, expiry, showOwner, canWake, onChange }: { d: Devi
   });
   const revoke = useMutation({ mutationFn: () => api('DELETE', `devices/${d.id}`), onSuccess: onChange });
   const wake = useMutation({ mutationFn: () => api<{ sent: number }>('POST', `devices/${d.id}/wake`, {}) });
+  const test = useMutation({ mutationFn: () => api<NetTest>('POST', `devices/${d.id}/test`, {}) });
+  const t = test.data;
   return (
     <li className="item">
       <div className="grow">
@@ -91,6 +93,17 @@ function DeviceRow({ d, admin, expiry, showOwner, canWake, onChange }: { d: Devi
             {patch.isError && <p className="error" role="alert">{patch.error.message}</p>}
           </form>
         )}
+        {test.isPending && <p className="muted small" role="status">Testing the connection…</p>}
+        {test.isError && <p className="error" role="alert">{test.error.message}</p>}
+        {t && (
+          <p className={t.verdict === 'ok' ? 'ok' : t.verdict === 'unreachable' ? 'error' : 'warn'} role="status">
+            {t.replies}/{t.sent} replies
+            {t.replies > 0 && ` · ${t.rtt_ms.toFixed(1)} ms`}
+            {t.path !== 'none' && ` · ${t.path}`}
+            {t.last_handshake && ` · handshake ${timeAgo(t.last_handshake)}`}
+            . {t.note}
+          </p>
+        )}
         {wake.isSuccess && <p className="ok" role="status">Wake packet sent. The device can take a minute to boot.</p>}
         {wake.isError && <p className="error" role="alert">{wake.error.message}</p>}
         {revoke.isError && <p className="error" role="alert">{revoke.error.message}</p>}
@@ -98,6 +111,8 @@ function DeviceRow({ d, admin, expiry, showOwner, canWake, onChange }: { d: Devi
       <div className="actions">
         <button disabled={!canWake || !d.mac || wake.isPending} onClick={() => wake.mutate()}
           title={!d.mac ? 'Add a MAC address first' : !canWake ? 'Whistle is unavailable on this Station' : 'Send Wake-on-LAN'}>Wake</button>
+        <button className="ghost" disabled={test.isPending} onClick={() => test.mutate()}
+          title="Check the connection between the Station and this device">Test network</button>
         {keys.state !== 'never' && keys.state !== 'hidden' && (
           <button className={keys.state === 'expired' ? '' : 'ghost'} disabled={renew.isPending} onClick={() => renew.mutate()}
             title="Re-authenticate this device: its keys are valid for a fresh period">Renew</button>

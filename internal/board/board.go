@@ -45,6 +45,9 @@ type Config struct {
 	// Relayed reports which devices the Station currently reaches through the
 	// Signal Box rather than directly, keyed by base64 WireGuard public key (UI-3).
 	Relayed func() map[string]bool
+	// Probe tests a device's mesh path for the dashboard's "Test network". Nil
+	// when the mesh is off.
+	Probe func(ctx context.Context, d *devices.Device) *ProbeResult
 	// BoardTLSURL is the Board's HTTPS address on the mesh, embedded in tickets
 	// together with the CA fingerprint. Empty when HTTPS is off.
 	BoardTLSURL string
@@ -77,6 +80,7 @@ type Board struct {
 	watch        *netutil.PeerWatch
 	ipLimiter    *accounts.Limiter
 	setupLimiter *accounts.Limiter
+	testLimiter  *accounts.Limiter
 }
 
 // New builds a Board. If no account exists yet it generates the one-time
@@ -91,6 +95,7 @@ func New(ctx context.Context, cfg Config) (*Board, error) {
 	b := &Board{cfg: cfg, log: cfg.Log, ctx: ctx, watch: &netutil.PeerWatch{Log: cfg.Log},
 		ipLimiter:    accounts.NewLimiter(30, time.Minute),
 		setupLimiter: accounts.NewLimiter(10, 15*time.Minute),
+		testLimiter:  accounts.NewLimiter(20, time.Minute),
 	}
 	need, err := cfg.Accounts.NeedsSetup(ctx)
 	if err != nil {
@@ -144,6 +149,7 @@ func (b *Board) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/devices/{id}", b.auth(false, b.handleDeviceRename))
 	mux.HandleFunc("DELETE /api/devices/{id}", b.auth(false, b.handleDeviceRevoke))
 	mux.HandleFunc("POST /api/devices/{id}/wake", b.auth(false, b.handleDeviceWake))
+	mux.HandleFunc("POST /api/devices/{id}/test", b.auth(false, b.handleDeviceTest))
 	mux.HandleFunc("POST /api/devices/{id}/renew", b.auth(false, b.handleDeviceRenew))
 	mux.HandleFunc("PUT /api/devices/{id}/key-expiry", b.auth(true, b.handleDeviceKeyExpiry))
 	mux.HandleFunc("GET /api/users", b.auth(true, b.handleUsers))
