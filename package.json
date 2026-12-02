@@ -1,0 +1,12 @@
+{
+  "name": "waystation",
+  "private": true,
+  "description": "Convenience scripts that forward to the dashboard in web/app",
+  "scripts": {
+    "dev": "npm --prefix web/app run dev",
+    "build": "npm --prefix web/app run build",
+    "test": "npm --prefix web/app run test",
+    "test:e2e": "npm --prefix web/app run test:e2e",
+    "typecheck": "npm --prefix web/app run typecheck"
+  }
+}

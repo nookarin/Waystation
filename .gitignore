@@ -31,3 +31,7 @@ PRD.md
 
 # stray plugin state written when a tool variable was unset
 /undefined/
+
+# Playwright
+test-results/
+playwright-report/
