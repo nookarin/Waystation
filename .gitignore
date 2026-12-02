@@ -24,7 +24,6 @@ coverage.out
 # editor / tooling
 .vscode/
 .idea/
-.claude/
 
 # private planning document (not part of the repository)
 PRD.md

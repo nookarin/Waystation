@@ -10,7 +10,6 @@
 ## Setup
 
 ```sh
-git config core.hooksPath .githooks   # enables the commit-msg hook
 go test ./...
 ```
 
@@ -19,9 +18,3 @@ Mesh tests that need root (network namespaces and TUN devices) are behind a buil
 ```sh
 make integration
 ```
-
-## Commits carry the author's own identity only
-
-Commit messages, pull requests, release notes and files must not credit an AI assistant as an author or
-co-author. All commits use the author's own Git identity. The `commit-msg` hook strips such lines locally,
-and CI fails a pull request that contains them.

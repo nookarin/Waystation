@@ -91,18 +91,3 @@ jobs:
           done
           docker logs ws
           exit 1
-
-  no-ai-attribution:
-    name: reject AI attribution in commits
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Reject AI attribution
-        run: |
-          if git log --format=%B ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }} \
-            | grep -iE 'co-authored-by:.*(claude|anthropic)|generated with.*claude|claude-session:'; then
-            echo "AI attribution found in commit messages"; exit 1
-          fi
