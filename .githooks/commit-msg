@@ -1,8 +1,0 @@
-#!/bin/sh
-# Strip AI attribution lines from commit messages (see CONTRIBUTING.md).
-# Enable with: git config core.hooksPath .githooks
-sed -i -E \
-  -e '/^Co-Authored-By:.*(Claude|anthropic)/Id' \
-  -e '/Generated with.*Claude/Id' \
-  -e '/^Claude-Session:/Id' \
-  "$1"
